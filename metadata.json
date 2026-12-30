@@ -1,0 +1,6 @@
+{
+  "name": "제주 운항레이더",
+  "description": "제주공항 항공편, 우도·마라도·추자도 여객선, 기상특보를 3초 만에 확인하는 모바일 최적화 실시간 운항 대시보드",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
