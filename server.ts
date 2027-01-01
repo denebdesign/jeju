@@ -9,14 +9,19 @@ const __dirname = path.dirname(__filename);
 
 const IS_PROD = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT || (IS_PROD ? 8080 : 3000));
-const FETCH_TIMEOUT_MS = 7000;
+const FETCH_TIMEOUT_MS = 10000;
 
 /**
- * 서버 전용 API 인증키 (절대 클라이언트 번들에 노출하지 않음)
+ * 환경변수 키 정리 (복사 시 섞이는 따옴표·공백·줄바꿈 제거)
+ * 주의: 키 값은 절대 응답이나 로그에 출력하지 않습니다.
  */
-const KAC_FLIGHT_API_KEY = (process.env.KAC_FLIGHT_API_KEY ?? '').trim();
-const KMA_WEATHER_API_KEY = (process.env.KMA_WEATHER_API_KEY ?? '').trim();
-const KOMSA_FERRY_API_KEY = (process.env.KOMSA_FERRY_API_KEY ?? '').trim();
+function sanitizeKey(raw: string | undefined): string {
+  return (raw ?? '').trim().replace(/^["']|["']$/g, '').replace(/\s+/g, '');
+}
+
+const KAC_FLIGHT_API_KEY = sanitizeKey(process.env.KAC_FLIGHT_API_KEY);
+const KMA_WEATHER_API_KEY = sanitizeKey(process.env.KMA_WEATHER_API_KEY);
+const KOMSA_FERRY_API_KEY = sanitizeKey(process.env.KOMSA_FERRY_API_KEY);
 
 const ALLOWED_ORIGINS = new Set(
   (process.env.ALLOWED_ORIGINS ?? process.env.ALLOWED_ORIGIN ?? '')
@@ -67,32 +72,70 @@ function formatNowKst(date: Date = new Date()): string {
 }
 
 /**
- * 공공데이터포털 Encoding/Decoding 인증키 모두 안전하게 처리
- * (키 값은 절대 로그에 출력하지 않습니다)
+ * 공공데이터포털 Encoding/Decoding 인증키 후보 생성
+ * (키 자체는 절대 로그/응답에 포함하지 않습니다)
  */
-function encodeServiceKey(rawKey: string): string {
-  return rawKey.includes('%') ? rawKey : encodeURIComponent(rawKey);
+function buildServiceKeyVariants(rawKey: string): string[] {
+  const variants: string[] = [];
+  if (rawKey.includes('%')) {
+    variants.push(rawKey);
+    try {
+      const decoded = decodeURIComponent(rawKey);
+      if (decoded !== rawKey) variants.push(encodeURIComponent(decoded));
+    } catch {
+      // ignore malformed percent sequence
+    }
+  } else {
+    variants.push(encodeURIComponent(rawKey));
+    variants.push(rawKey);
+  }
+  return Array.from(new Set(variants));
 }
 
-/** 타임아웃 포함 외부 공공 API 호출 (허용된 공공 호스트만 사용) */
+/** 안전한 짧은 에러 코드만 추출 (키/URL 절대 포함 금지) */
+function sanitizeErrorReason(err: unknown): string {
+  if (!(err instanceof Error)) return 'UNKNOWN_ERROR';
+  if (err.name === 'AbortError') return 'UPSTREAM_TIMEOUT';
+  const msg = err.message || 'ERROR';
+  // 키가 섞일 가능성을 원천 차단하기 위해 짧은 상태 코드/영문·숫자·밑줄·콜론만 허용
+  const cleaned = msg.replace(/[^A-Za-z0-9_:.\-\s]/g, '').trim().slice(0, 64);
+  return cleaned || 'UPSTREAM_ERROR';
+}
+
+/** 타임아웃 포함 외부 공공 API 호출 (허용된 공식 공공 호스트만 사용) */
 async function fetchExternalText(url: string, accept: string): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { Accept: accept },
+      headers: {
+        Accept: accept,
+        'User-Agent': 'JejuFlightCheck/1.0',
+      },
     });
     if (!res.ok) {
-      throw new Error(`Upstream HTTP ${res.status}`);
+      throw new Error(`HTTP_${res.status}`);
     }
     return await res.text();
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    if (err instanceof Error && /^HTTP_\d+$/.test(err.message)) {
+      throw err;
+    }
+    const causeCode =
+      err instanceof Error && typeof (err as { cause?: { code?: string } }).cause?.code === 'string'
+        ? (err as { cause?: { code?: string } }).cause!.code!
+        : 'FETCH_FAILED';
+    throw new Error(`NET_${causeCode}`);
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** XML 태그 텍스트 안전 추출 (외부 XML 실행/엔티티 확장 없음) */
+/** XML 태그 텍스트 안전 추출 */
 function extractXmlBlocks(xml: string, tag: string): string[] {
   const regex = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'gi');
   const results: string[] = [];
@@ -115,6 +158,23 @@ function extractXmlValue(block: string, tag: string): string {
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .trim();
+}
+
+function extractPortalErrorCode(bodyText: string): string | null {
+  const returnReasonCode = extractXmlValue(bodyText, 'returnReasonCode');
+  const resultCode = extractXmlValue(bodyText, 'resultCode');
+  const errMsg = extractXmlValue(bodyText, 'errMsg');
+  const returnAuthMsg = extractXmlValue(bodyText, 'returnAuthMsg');
+  if (returnReasonCode && returnReasonCode !== '00') {
+    return `PORTAL_${returnReasonCode}_${(returnAuthMsg || errMsg || 'ERR').slice(0, 32)}`;
+  }
+  if (resultCode && resultCode !== '00') {
+    return `CODE_${resultCode}`;
+  }
+  if (errMsg) {
+    return `ERR_${errMsg.slice(0, 32)}`;
+  }
+  return null;
 }
 
 function formatHhmm(raw: string): string {
@@ -151,11 +211,17 @@ function windDegToKorean(deg: number): string {
   return dirs[idx] ?? '북풍';
 }
 
-function getKmaBaseDateTime(date: Date = new Date()): { baseDate: string; baseTime: string } {
+function getKmaBaseDateTime(hoursAgoOffset = 0, date: Date = new Date()): {
+  baseDate: string;
+  baseTime: string;
+} {
   const kst = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Seoul' }));
-  // 초단기실황은 매 정시 발표 후 약 40분 뒤 안정 제공
-  if (kst.getMinutes() < 40) {
+  // 초단기실황은 매 정시 생성 후 약 40~45분 뒤 안정 제공
+  if (kst.getMinutes() < 45) {
     kst.setHours(kst.getHours() - 1);
+  }
+  if (hoursAgoOffset > 0) {
+    kst.setHours(kst.getHours() - hoursAgoOffset);
   }
   const yyyy = kst.getFullYear();
   const mm = String(kst.getMonth() + 1).padStart(2, '0');
@@ -179,52 +245,73 @@ function getKmaAdvisoryDates(date: Date = new Date()): { fromTmFc: string; toTmF
 // 1. 한국공항공사(KAC) 실시간 항공기 운항정보 조회
 // ------------------------------------------------------------------
 async function loadKacFlights() {
-  const key = encodeServiceKey(KAC_FLIGHT_API_KEY);
-  const fetchDirection = async (ioType: 'O' | 'I') => {
-    const url =
-      `https://openapi.airport.co.kr/service/rest/FlightStatusList/getFlightStatusList` +
-      `?serviceKey=${key}&schAirCode=CJU&schIOType=${ioType}&numOfRows=40&pageNo=1`;
-    const xml = await fetchExternalText(url, 'application/xml, text/xml');
-    const items = extractXmlBlocks(xml, 'item');
-    return items.map((block, index) => {
-      const flightNo = extractXmlValue(block, 'airFln') || `FLT${index}`;
-      const airline = extractXmlValue(block, 'airlineKorean') || '항공사';
-      const boardingKor = extractXmlValue(block, 'boardingKor') || (ioType === 'O' ? '제주' : '기타');
-      const arrivedKor = extractXmlValue(block, 'arrivedKor') || (ioType === 'I' ? '제주' : '기타');
-      const std = formatHhmm(extractXmlValue(block, 'std'));
-      const etdRaw = extractXmlValue(block, 'etd');
-      const etd = etdRaw ? formatHhmm(etdRaw) : undefined;
-      const gate = extractXmlValue(block, 'gate') || undefined;
-      const rmkKor = extractXmlValue(block, 'rmkKor') || '';
-      const mapped = normalizeFlightStatus(rmkKor);
-      const otherAirport = ioType === 'O' ? arrivedKor : boardingKor;
-      const routeCategory = normalizeRouteCategory(otherAirport);
+  const keyVariants = buildServiceKeyVariants(KAC_FLIGHT_API_KEY);
+  const baseUrls = [
+    'https://openapi.airport.co.kr/service/rest/FlightStatusList/getFlightStatusList',
+    'http://openapi.airport.co.kr/service/rest/FlightStatusList/getFlightStatusList',
+  ];
 
-      return {
-        id: `${ioType}-${flightNo}-${std}-${index}`,
-        flightNo,
-        airline,
-        direction: ioType === 'O' ? ('departure' as const) : ('arrival' as const),
-        route: `${boardingKor} → ${arrivedKor}`,
-        destination: routeCategory,
-        scheduledTime: std,
-        estimatedTime: etd && etd !== std ? etd : undefined,
-        gate,
-        status: mapped.status,
-        reason:
-          mapped.status === '결항' || mapped.status === '지연'
-            ? rmkKor || (mapped.status === '결항' ? '운항 통제 또는 기상 사유' : '운항 지연')
-            : undefined,
-      };
-    });
-  };
+  let lastError: unknown = new Error('KAC_EMPTY');
 
-  const [departures, arrivals] = await Promise.all([fetchDirection('O'), fetchDirection('I')]);
-  const combined = [...departures, ...arrivals];
-  if (combined.length === 0) {
-    throw new Error('KAC returned empty flight list');
+  for (const baseUrl of baseUrls) {
+    for (const key of keyVariants) {
+      try {
+        const fetchDirection = async (ioType: 'O' | 'I') => {
+          const url = `${baseUrl}?serviceKey=${key}&schAirCode=CJU&schIOType=${ioType}&numOfRows=40&pageNo=1`;
+          const xml = await fetchExternalText(url, 'application/xml, text/xml');
+          const portalErr = extractPortalErrorCode(xml);
+          if (portalErr) {
+            throw new Error(`KAC_${portalErr}`);
+          }
+          const items = extractXmlBlocks(xml, 'item');
+          return items.map((block, index) => {
+            const flightNo = extractXmlValue(block, 'airFln') || `FLT${index}`;
+            const airline = extractXmlValue(block, 'airlineKorean') || '항공사';
+            const boardingKor =
+              extractXmlValue(block, 'boardingKor') || (ioType === 'O' ? '제주' : '기타');
+            const arrivedKor =
+              extractXmlValue(block, 'arrivedKor') || (ioType === 'I' ? '제주' : '기타');
+            const std = formatHhmm(extractXmlValue(block, 'std'));
+            const etdRaw = extractXmlValue(block, 'etd');
+            const etd = etdRaw ? formatHhmm(etdRaw) : undefined;
+            const gate = extractXmlValue(block, 'gate') || undefined;
+            const rmkKor = extractXmlValue(block, 'rmkKor') || '';
+            const mapped = normalizeFlightStatus(rmkKor);
+            const otherAirport = ioType === 'O' ? arrivedKor : boardingKor;
+            const routeCategory = normalizeRouteCategory(otherAirport);
+
+            return {
+              id: `${ioType}-${flightNo}-${std}-${index}`,
+              flightNo,
+              airline,
+              direction: ioType === 'O' ? ('departure' as const) : ('arrival' as const),
+              route: `${boardingKor} → ${arrivedKor}`,
+              destination: routeCategory,
+              scheduledTime: std,
+              estimatedTime: etd && etd !== std ? etd : undefined,
+              gate,
+              status: mapped.status,
+              reason:
+                mapped.status === '결항' || mapped.status === '지연'
+                  ? rmkKor || (mapped.status === '결항' ? '운항 통제 또는 기상 사유' : '운항 지연')
+                  : undefined,
+            };
+          });
+        };
+
+        const [departures, arrivals] = await Promise.all([fetchDirection('O'), fetchDirection('I')]);
+        const combined = [...departures, ...arrivals];
+        if (combined.length === 0) {
+          throw new Error('KAC_EMPTY_LIST');
+        }
+        return combined;
+      } catch (err) {
+        lastError = err;
+      }
+    }
   }
-  return combined;
+
+  throw lastError;
 }
 
 // ------------------------------------------------------------------
@@ -238,34 +325,66 @@ const JEJU_GRIDS = [
   { id: 'south', regionName: '남부 / 서귀포', areaDetail: '중문 · 송악산', nx: 52, ny: 33 },
 ];
 
-async function fetchKmaGrid(nx: number, ny: number, baseDate: string, baseTime: string) {
-  const key = encodeServiceKey(KMA_WEATHER_API_KEY);
-  const url =
-    `https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst` +
-    `?serviceKey=${key}&dataType=JSON&numOfRows=20&pageNo=1` +
-    `&base_date=${baseDate}&base_time=${baseTime}&nx=${nx}&ny=${ny}`;
-  const text = await fetchExternalText(url, 'application/json');
-  const json = JSON.parse(text) as {
-    response?: { body?: { items?: { item?: Array<{ category: string; obsrValue: string }> } } };
-  };
-  const items = json.response?.body?.items?.item ?? [];
-  const valueMap = new Map(items.map((it) => [it.category, Number(it.obsrValue)]));
-  return {
-    temperatureC: Math.round(valueMap.get('T1H') ?? 15),
-    windSpeedMs: Number((valueMap.get('WSD') ?? 0).toFixed(1)),
-    windDirection: windDegToKorean(valueMap.get('VEC') ?? 0),
-    precipitationMm: Number((valueMap.get('RN1') ?? 0).toFixed(1)),
-  };
+async function fetchKmaGrid(nx: number, ny: number) {
+  const keyVariants = buildServiceKeyVariants(KMA_WEATHER_API_KEY);
+  let lastError: unknown = new Error('KMA_GRID_FAILED');
+
+  for (const key of keyVariants) {
+    for (const offset of [0, 1]) {
+      const { baseDate, baseTime } = getKmaBaseDateTime(offset);
+      try {
+        const url =
+          `https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst` +
+          `?serviceKey=${key}&dataType=JSON&numOfRows=50&pageNo=1` +
+          `&base_date=${baseDate}&base_time=${baseTime}&nx=${nx}&ny=${ny}`;
+        const text = await fetchExternalText(url, 'application/json, text/xml');
+        if (!text.trim().startsWith('{')) {
+          const portalErr = extractPortalErrorCode(text);
+          throw new Error(`KMA_${portalErr ?? 'NON_JSON'}`);
+        }
+        const json = JSON.parse(text) as {
+          response?: {
+            header?: { resultCode?: string; resultMsg?: string };
+            body?: { items?: { item?: Array<{ category: string; obsrValue: string }> } };
+          };
+        };
+        const resultCode = json.response?.header?.resultCode;
+        if (resultCode && resultCode !== '00') {
+          if (resultCode === '03' && offset === 0) {
+            continue; // 최신 정시 미발표 시 1시간 전 재조회
+          }
+          throw new Error(`KMA_CODE_${resultCode}`);
+        }
+        const items = json.response?.body?.items?.item ?? [];
+        if (items.length === 0) {
+          if (offset === 0) continue;
+          throw new Error('KMA_EMPTY_ITEMS');
+        }
+        const valueMap = new Map(items.map((it) => [it.category, Number(it.obsrValue)]));
+        return {
+          temperatureC: Math.round(valueMap.get('T1H') ?? 15),
+          windSpeedMs: Number((valueMap.get('WSD') ?? 0).toFixed(1)),
+          windDirection: windDegToKorean(valueMap.get('VEC') ?? 0),
+          precipitationMm: Number((valueMap.get('RN1') ?? 0).toFixed(1)),
+        };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 async function fetchKmaAdvisories() {
-  const key = encodeServiceKey(KMA_WEATHER_API_KEY);
+  const key = buildServiceKeyVariants(KMA_WEATHER_API_KEY)[0];
   const { fromTmFc, toTmFc } = getKmaAdvisoryDates();
   const url =
     `https://apis.data.go.kr/1360000/WthrWrnInfoService/getWthrWrnList` +
     `?serviceKey=${key}&dataType=JSON&numOfRows=10&pageNo=1&stnId=184` +
     `&fromTmFc=${fromTmFc}&toTmFc=${toTmFc}`;
   const text = await fetchExternalText(url, 'application/json');
+  if (!text.trim().startsWith('{')) return [];
   const json = JSON.parse(text) as {
     response?: { body?: { items?: { item?: Array<{ title?: string; tmFc?: string }> } } };
   };
@@ -291,14 +410,12 @@ async function fetchKmaAdvisories() {
 }
 
 async function loadKmaWeather() {
-  const { baseDate, baseTime } = getKmaBaseDateTime();
-  // 동일 격자(제주공항/북부) 중복 호출 방지
-  const uniqueGrids = new Map<string, Promise<ReturnType<typeof fetchKmaGrid> extends Promise<infer U> ? U : never>>();
+  const uniqueGrids = new Map<string, ReturnType<typeof fetchKmaGrid>>();
   const getGrid = (nx: number, ny: number) => {
     const k = `${nx},${ny}`;
     let p = uniqueGrids.get(k);
     if (!p) {
-      p = fetchKmaGrid(nx, ny, baseDate, baseTime);
+      p = fetchKmaGrid(nx, ny);
       uniqueGrids.set(k, p);
     }
     return p;
@@ -378,71 +495,105 @@ async function loadKmaWeather() {
 // 3. 한국해양교통안전공단(KOMSA) 여객선 운항정보 조회
 // ------------------------------------------------------------------
 async function loadKomsaFerries() {
-  const key = encodeServiceKey(KOMSA_FERRY_API_KEY);
-  const url =
-    `https://apis.data.go.kr/1192000/selectOperationInfoList/getOperationInfoList` +
-    `?serviceKey=${key}&type=json&numOfRows=50&pageNo=1`;
-  const text = await fetchExternalText(url, 'application/json, application/xml, text/xml');
+  const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
+  let lastError: unknown = new Error('KOMSA_FAILED');
 
-  const isJson = text.trim().startsWith('{') || text.trim().startsWith('[');
-  let rawItems: Array<Record<string, string>> = [];
+  for (const key of keyVariants) {
+    try {
+      const url =
+        `https://apis.data.go.kr/1192000/selectOperationInfoList/getOperationInfoList` +
+        `?serviceKey=${key}&type=json&numOfRows=50&pageNo=1`;
+      const text = await fetchExternalText(url, 'application/json, application/xml, text/xml');
 
-  if (isJson) {
-    const parsed = JSON.parse(text) as {
-      response?: { body?: { items?: { item?: Array<Record<string, string>> } } };
-      items?: Array<Record<string, string>>;
-    };
-    rawItems = parsed.response?.body?.items?.item ?? parsed.items ?? [];
-  } else {
-    const blocks = extractXmlBlocks(text, 'item');
-    rawItems = blocks.map((b) => ({
-      routeNm: extractXmlValue(b, 'routeNm') || extractXmlValue(b, 'wlnm'),
-      depPort: extractXmlValue(b, 'depPort') || extractXmlValue(b, 'strtPortNm'),
-      arrPort: extractXmlValue(b, 'arrPort') || extractXmlValue(b, 'endPortNm'),
-      opStatus: extractXmlValue(b, 'opStatus') || extractXmlValue(b, 'operStatus') || extractXmlValue(b, 'rmk'),
-      firstTm: extractXmlValue(b, 'firstTm') || extractXmlValue(b, 'depTime'),
-      lastTm: extractXmlValue(b, 'lastTm') || extractXmlValue(b, 'arrTime'),
-      reason: extractXmlValue(b, 'ctrlReason') || extractXmlValue(b, 'reason'),
-    }));
+      const isJson = text.trim().startsWith('{') || text.trim().startsWith('[');
+      let rawItems: Array<Record<string, string>> = [];
+
+      if (isJson) {
+        const parsed = JSON.parse(text) as {
+          response?: {
+            header?: { resultCode?: string };
+            body?: { items?: { item?: Array<Record<string, string>> } };
+          };
+          items?: Array<Record<string, string>>;
+        };
+        const code = parsed.response?.header?.resultCode;
+        if (code && code !== '00') {
+          throw new Error(`KOMSA_CODE_${code}`);
+        }
+        rawItems = parsed.response?.body?.items?.item ?? parsed.items ?? [];
+      } else {
+        const portalErr = extractPortalErrorCode(text);
+        if (portalErr) {
+          throw new Error(`KOMSA_${portalErr}`);
+        }
+        const blocks = extractXmlBlocks(text, 'item');
+        rawItems = blocks.map((b) => ({
+          routeNm: extractXmlValue(b, 'routeNm') || extractXmlValue(b, 'wlnm'),
+          depPort: extractXmlValue(b, 'depPort') || extractXmlValue(b, 'strtPortNm'),
+          arrPort: extractXmlValue(b, 'arrPort') || extractXmlValue(b, 'endPortNm'),
+          opStatus:
+            extractXmlValue(b, 'opStatus') ||
+            extractXmlValue(b, 'operStatus') ||
+            extractXmlValue(b, 'rmk'),
+          firstTm: extractXmlValue(b, 'firstTm') || extractXmlValue(b, 'depTime'),
+          lastTm: extractXmlValue(b, 'lastTm') || extractXmlValue(b, 'arrTime'),
+          reason: extractXmlValue(b, 'ctrlReason') || extractXmlValue(b, 'reason'),
+        }));
+      }
+
+      const jejuKeywords = [
+        '제주',
+        '우도',
+        '성산',
+        '종달',
+        '마라도',
+        '가파도',
+        '모슬포',
+        '송악산',
+        '추자',
+      ];
+      const filtered = rawItems.filter((it) => {
+        const joined = Object.values(it).join(' ');
+        return jejuKeywords.some((kw) => joined.includes(kw));
+      });
+
+      if (filtered.length === 0) {
+        throw new Error('KOMSA_EMPTY_JEJU_ROUTES');
+      }
+
+      return filtered.slice(0, 8).map((it, idx) => {
+        const statusRaw = String(it.opStatus ?? it.operStatus ?? it.rmk ?? '');
+        let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
+        if (statusRaw.includes('통제') && statusRaw.includes('부분')) status = '부분통제';
+        else if (statusRaw.includes('결항') || statusRaw.includes('통제')) status = '전면통제';
+        else if (statusRaw.includes('종료') || statusRaw.includes('마감')) status = '운항종료';
+        else if (statusRaw.includes('정상')) status = '정상운항';
+
+        const routeName =
+          it.routeNm ||
+          (it.depPort && it.arrPort ? `${it.depPort} ↔ ${it.arrPort}` : `제주 항로 ${idx + 1}`);
+
+        return {
+          id: `komsa-${idx}`,
+          routeName,
+          ports: it.depPort && it.arrPort ? `${it.depPort} · ${it.arrPort}` : '제주 연안여객터미널',
+          status,
+          firstBoat: formatHhmm(String(it.firstTm ?? '08:00')),
+          lastBoat: formatHhmm(String(it.lastTm ?? '17:00')),
+          reason: it.reason || undefined,
+          notice:
+            status === '운항종료'
+              ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
+              : '바다 날씨는 수시로 바뀌니 출발 전 선사 공지도 꼭 확인하세요.',
+          officialUrl: 'https://mtis.komsa.or.kr/',
+        };
+      });
+    } catch (err) {
+      lastError = err;
+    }
   }
 
-  const jejuKeywords = ['제주', '우도', '성산', '종달', '마라도', '가파도', '모슬포', '송악산', '추자'];
-  const filtered = rawItems.filter((it) => {
-    const joined = Object.values(it).join(' ');
-    return jejuKeywords.some((kw) => joined.includes(kw));
-  });
-
-  if (filtered.length === 0) {
-    throw new Error('KOMSA returned no Jeju ferry routes');
-  }
-
-  return filtered.slice(0, 8).map((it, idx) => {
-    const statusRaw = String(it.opStatus ?? it.operStatus ?? it.rmk ?? '');
-    let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
-    if (statusRaw.includes('통제') && statusRaw.includes('부분')) status = '부분통제';
-    else if (statusRaw.includes('결항') || statusRaw.includes('통제')) status = '전면통제';
-    else if (statusRaw.includes('종료') || statusRaw.includes('마감')) status = '운항종료';
-    else if (statusRaw.includes('정상')) status = '정상운항';
-
-    const routeName =
-      it.routeNm ||
-      (it.depPort && it.arrPort ? `${it.depPort} ↔ ${it.arrPort}` : `제주 항로 ${idx + 1}`);
-
-    return {
-      id: `komsa-${idx}`,
-      routeName,
-      ports: it.depPort && it.arrPort ? `${it.depPort} · ${it.arrPort}` : '제주 연안여객터미널',
-      status,
-      firstBoat: formatHhmm(String(it.firstTm ?? '08:00')),
-      lastBoat: formatHhmm(String(it.lastTm ?? '17:00')),
-      reason: it.reason || undefined,
-      notice:
-        status === '운항종료'
-          ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
-          : '바다 날씨는 수시로 바뀌니 출발 전 선사 공지도 꼭 확인하세요.',
-      officialUrl: 'https://mtis.komsa.or.kr/',
-    };
-  });
+  throw lastError;
 }
 
 // ------------------------------------------------------------------
@@ -452,7 +603,6 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
 
-  // 허용된 Origin에만 CORS 헤더 반환 (기본 동일 출처)
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
     if (origin && ALLOWED_ORIGINS.has(origin)) {
@@ -468,7 +618,6 @@ async function startServer() {
     next();
   });
 
-  // 상태 확인용 엔드포인트 (키 값 자체는 노출하지 않고 설정 여부만 boolean 반환)
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
@@ -481,23 +630,38 @@ async function startServer() {
     });
   });
 
-  // 항공편 API
   app.get('/api/flights', async (_req: Request, res: Response) => {
     if (!KAC_FLIGHT_API_KEY) {
-      res.json({ items: [], cacheStatus: 'UNCONFIGURED', updatedAtKst: formatNowKst(), warning: 'KAC_KEY_MISSING' });
+      res.json({
+        items: [],
+        cacheStatus: 'UNCONFIGURED',
+        updatedAtKst: formatNowKst(),
+        warning: 'KAC_KEY_MISSING',
+      });
       return;
     }
     const cached = getCached<Awaited<ReturnType<typeof loadKacFlights>>>('flights');
     if (cached?.isFresh) {
-      res.json({ items: cached.entry.data, cacheStatus: 'HIT', updatedAtKst: cached.entry.updatedAtKst, warning: null });
+      res.json({
+        items: cached.entry.data,
+        cacheStatus: 'HIT',
+        updatedAtKst: cached.entry.updatedAtKst,
+        warning: null,
+      });
       return;
     }
     try {
       const items = await loadKacFlights();
       const saved = setCached('flights', items, 60_000);
-      res.json({ items: saved.data, cacheStatus: 'MISS', updatedAtKst: saved.updatedAtKst, warning: null });
-    } catch {
-      console.error('[api/flights] upstream request failed');
+      res.json({
+        items: saved.data,
+        cacheStatus: 'MISS',
+        updatedAtKst: saved.updatedAtKst,
+        warning: null,
+      });
+    } catch (err) {
+      const reason = sanitizeErrorReason(err);
+      console.error(`[api/flights] upstream failed: ${reason}`);
       if (cached) {
         res.json({
           items: cached.entry.data,
@@ -507,27 +671,48 @@ async function startServer() {
         });
         return;
       }
-      res.status(502).json({ items: [], cacheStatus: 'ERROR', updatedAtKst: formatNowKst(), warning: 'FLIGHTS_UNAVAILABLE' });
+      res.status(502).json({
+        items: [],
+        cacheStatus: 'ERROR',
+        updatedAtKst: formatNowKst(),
+        warning: 'FLIGHTS_UNAVAILABLE',
+        detail: reason,
+      });
     }
   });
 
-  // 여객선 API
   app.get('/api/ferries', async (_req: Request, res: Response) => {
     if (!KOMSA_FERRY_API_KEY) {
-      res.json({ items: [], cacheStatus: 'UNCONFIGURED', updatedAtKst: formatNowKst(), warning: 'KOMSA_KEY_MISSING' });
+      res.json({
+        items: [],
+        cacheStatus: 'UNCONFIGURED',
+        updatedAtKst: formatNowKst(),
+        warning: 'KOMSA_KEY_MISSING',
+      });
       return;
     }
     const cached = getCached<Awaited<ReturnType<typeof loadKomsaFerries>>>('ferries');
     if (cached?.isFresh) {
-      res.json({ items: cached.entry.data, cacheStatus: 'HIT', updatedAtKst: cached.entry.updatedAtKst, warning: null });
+      res.json({
+        items: cached.entry.data,
+        cacheStatus: 'HIT',
+        updatedAtKst: cached.entry.updatedAtKst,
+        warning: null,
+      });
       return;
     }
     try {
       const items = await loadKomsaFerries();
       const saved = setCached('ferries', items, 120_000);
-      res.json({ items: saved.data, cacheStatus: 'MISS', updatedAtKst: saved.updatedAtKst, warning: null });
-    } catch {
-      console.error('[api/ferries] upstream request failed');
+      res.json({
+        items: saved.data,
+        cacheStatus: 'MISS',
+        updatedAtKst: saved.updatedAtKst,
+        warning: null,
+      });
+    } catch (err) {
+      const reason = sanitizeErrorReason(err);
+      console.error(`[api/ferries] upstream failed: ${reason}`);
       if (cached) {
         res.json({
           items: cached.entry.data,
@@ -537,27 +722,50 @@ async function startServer() {
         });
         return;
       }
-      res.status(502).json({ items: [], cacheStatus: 'ERROR', updatedAtKst: formatNowKst(), warning: 'FERRIES_UNAVAILABLE' });
+      res.status(502).json({
+        items: [],
+        cacheStatus: 'ERROR',
+        updatedAtKst: formatNowKst(),
+        warning: 'FERRIES_UNAVAILABLE',
+        detail: reason,
+      });
     }
   });
 
-  // 기상·특보 API
   app.get('/api/weather', async (_req: Request, res: Response) => {
     if (!KMA_WEATHER_API_KEY) {
-      res.json({ summary: null, regions: [], advisories: [], cacheStatus: 'UNCONFIGURED', updatedAtKst: formatNowKst(), warning: 'KMA_KEY_MISSING' });
+      res.json({
+        summary: null,
+        regions: [],
+        advisories: [],
+        cacheStatus: 'UNCONFIGURED',
+        updatedAtKst: formatNowKst(),
+        warning: 'KMA_KEY_MISSING',
+      });
       return;
     }
     const cached = getCached<Awaited<ReturnType<typeof loadKmaWeather>>>('weather');
     if (cached?.isFresh) {
-      res.json({ ...cached.entry.data, cacheStatus: 'HIT', updatedAtKst: cached.entry.updatedAtKst, warning: null });
+      res.json({
+        ...cached.entry.data,
+        cacheStatus: 'HIT',
+        updatedAtKst: cached.entry.updatedAtKst,
+        warning: null,
+      });
       return;
     }
     try {
       const weather = await loadKmaWeather();
       const saved = setCached('weather', weather, 180_000);
-      res.json({ ...saved.data, cacheStatus: 'MISS', updatedAtKst: saved.updatedAtKst, warning: null });
-    } catch {
-      console.error('[api/weather] upstream request failed');
+      res.json({
+        ...saved.data,
+        cacheStatus: 'MISS',
+        updatedAtKst: saved.updatedAtKst,
+        warning: null,
+      });
+    } catch (err) {
+      const reason = sanitizeErrorReason(err);
+      console.error(`[api/weather] upstream failed: ${reason}`);
       if (cached) {
         res.json({
           ...cached.entry.data,
@@ -567,16 +775,22 @@ async function startServer() {
         });
         return;
       }
-      res.status(502).json({ summary: null, regions: [], advisories: [], cacheStatus: 'ERROR', updatedAtKst: formatNowKst(), warning: 'WEATHER_UNAVAILABLE' });
+      res.status(502).json({
+        summary: null,
+        regions: [],
+        advisories: [],
+        cacheStatus: 'ERROR',
+        updatedAtKst: formatNowKst(),
+        warning: 'WEATHER_UNAVAILABLE',
+        detail: reason,
+      });
     }
   });
 
-  // 알 수 없는 API 경로는 HTML 대신 404 JSON 반환
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ ok: false, error: 'API route not found' });
   });
 
-  // 프론트엔드 서빙 (개발: Vite middleware / 프로덕션: dist 정적 파일)
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
