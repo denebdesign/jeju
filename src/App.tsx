@@ -31,11 +31,11 @@ export default function App() {
   }, []);
 
   const loadStatus = useCallback(
-    async (targetScenario: ScenarioMode, announce?: string) => {
+    async (targetScenario: ScenarioMode, announce?: string, preferLive: boolean = true) => {
       setIsRefreshing(true);
       setErrorMessage(null);
       try {
-        const nextSnapshot = await fetchJejuLiveStatus(targetScenario);
+        const nextSnapshot = await fetchJejuLiveStatus(targetScenario, preferLive);
         setSnapshot(nextSnapshot);
         if (announce) {
           showToast(announce);
@@ -52,7 +52,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    void loadStatus('caution');
+    void loadStatus('caution', undefined, true);
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
@@ -64,12 +64,13 @@ export default function App() {
     setScenario(nextScenario);
     void loadStatus(
       nextScenario,
-      `${SCENARIO_META[nextScenario].shortLabel} 상태로 바꿨어요.`
+      `${SCENARIO_META[nextScenario].shortLabel} 상태로 바꿨어요.`,
+      false
     );
   };
 
   const handleRefresh = () => {
-    void loadStatus(scenario, '지금 시각으로 새로 불러왔어요.');
+    void loadStatus(scenario, '지금 시각으로 새로 불러왔어요.', true);
   };
 
   return (

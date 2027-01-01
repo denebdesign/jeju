@@ -12,7 +12,7 @@ import type {
 import { MOCK_SCENARIOS } from './mockData';
 
 /**
- * 프록시 연동용 공유 타입 (Cloud Run 프록시 응답 스키마 호환)
+ * 프록시 연동용 공유 타입 (Express server.ts 응답 스키마 호환)
  */
 export type ScenarioType = 'clear' | 'windy' | 'typhoon';
 
@@ -28,6 +28,7 @@ export interface FlightItem {
   destination: string;
   scheduledTime: string;
   estimatedTime?: string;
+  gate?: string;
   status: ProxyFlightStatus;
   reason?: string;
 }
@@ -62,21 +63,15 @@ export interface RadarResponse<T> {
 }
 
 /**
- * Vite 환경변수: .env.local 또는 배포 빌드 시 주입
- * 예: VITE_PROXY_BASE_URL=https://jeju-radar-proxy-xxxx-du.a.run.app
+ * 기본값은 동일 출처(/api/*)를 호출합니다.
+ * 프론트엔드를 별도 도메인에 정적 호스팅할 때만 VITE_PROXY_BASE_URL을 지정하세요.
+ * API 인증키는 브라우저에 두지 않고 server.ts(process.env)에서만 사용합니다.
  */
 const PROXY_BASE_URL = ((import.meta.env.VITE_PROXY_BASE_URL as string | undefined) ?? '').replace(
   /\/$/,
   ''
 );
-const FETCH_TIMEOUT_MS = 7000;
-
-const API_CONFIG = {
-  mode: (import.meta.env.VITE_DATA_MODE as 'mock' | 'live' | undefined) ?? 'mock',
-  kacFlightKey: (import.meta.env.VITE_KAC_FLIGHT_API_KEY as string | undefined) ?? '',
-  kmaWeatherKey: (import.meta.env.VITE_KMA_WEATHER_API_KEY as string | undefined) ?? '',
-  komsaFerryKey: (import.meta.env.VITE_KOMSA_FERRY_API_KEY as string | undefined) ?? '',
-};
+const FETCH_TIMEOUT_MS = 8000;
 
 const VALID_ROUTE_CATEGORIES = new Set<Exclude<FlightRouteFilter, '전체'>>([
   '김포',
@@ -89,16 +84,6 @@ const VALID_ROUTE_CATEGORIES = new Set<Exclude<FlightRouteFilter, '전체'>>([
 
 export function mapScenarioTypeToMode(type: ScenarioType): ScenarioMode {
   return type === 'windy' ? 'caution' : type;
-}
-
-export function getConfiguredDataMode(): 'mock' | 'live' {
-  const hasAnyKey = Boolean(
-    PROXY_BASE_URL ||
-      API_CONFIG.kacFlightKey ||
-      API_CONFIG.kmaWeatherKey ||
-      API_CONFIG.komsaFerryKey
-  );
-  return (Boolean(PROXY_BASE_URL) || API_CONFIG.mode === 'live') && hasAnyKey ? 'live' : 'mock';
 }
 
 /** 현재 KST 기준 시각을 YYYY-MM-DD HH:MM 형식으로 반환 */
@@ -114,7 +99,7 @@ export function formatKstTimestamp(date: Date = new Date()): string {
 }
 
 /**
- * Cloud Run 등 프록시 서버 공통 fetch 유틸 (7초 타임아웃)
+ * 서버 프록시(/api/* 또는 VITE_PROXY_BASE_URL/api/*) 공통 fetch 유틸
  */
 export async function fetchFromProxy<T>(path: string): Promise<{
   payload: T;
@@ -122,10 +107,6 @@ export async function fetchFromProxy<T>(path: string): Promise<{
   cacheStatus: string;
   warning: string | null;
 }> {
-  if (!PROXY_BASE_URL) {
-    throw new Error('VITE_PROXY_BASE_URL is not set');
-  }
-
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
@@ -186,6 +167,7 @@ function mapProxyFlight(item: FlightItem): FlightRecord {
     destination: destPart || (item.direction === 'arrival' ? '제주' : item.destination),
     scheduledTime: item.scheduledTime,
     estimatedTime: item.estimatedTime,
+    gate: item.gate,
     status: mappedStatus.status,
     signal: mappedStatus.signal,
     reason: item.reason,
@@ -222,7 +204,7 @@ function mapProxyFerry(item: FerryItem): FerryRoute {
     intervalNote: item.notice ?? '출발 전 선사 운항 일정을 확인해 주세요.',
     reason: item.reason,
     controlDetail: item.notice,
-    links: [{ label: '공식 운항 정보 확인', url: item.officialUrl }],
+    links: [{ label: '한국해양교통안전공단 확인', url: item.officialUrl }],
   };
 }
 
@@ -274,7 +256,7 @@ function buildSummaryMetrics(
 
   let flightSignal: SignalLevel = 'normal';
   let flightLabel = '원활';
-  if (cancelledCount >= Math.ceil(totalCount * 0.4)) {
+  if (totalCount > 0 && cancelledCount >= Math.ceil(totalCount * 0.4)) {
     flightSignal = 'danger';
     flightLabel = '다수 결항';
   } else if (cancelledCount > 0 || delayedCount > 0) {
@@ -294,6 +276,9 @@ function buildSummaryMetrics(
   } else if (suspendedCount > 0 || partialCount > 0) {
     ferrySignal = 'caution';
     ferryLabel = '부분통제';
+  } else if (normalCount === 0 && ferries.length > 0) {
+    ferrySignal = 'unknown';
+    ferryLabel = '운항종료';
   }
 
   const activeTypes = advisories.map((a) => {
@@ -337,6 +322,8 @@ function buildSummaryMetrics(
           ? `${normalCount}개 항로 정상`
           : ferrySignal === 'danger'
           ? `${suspendedCount}개 항로 전면통제`
+          : ferrySignal === 'unknown'
+          ? '금일 운항 마감'
           : `부분 ${partialCount} · 통제 ${suspendedCount}`,
       normalCount,
       partialCount,
@@ -352,13 +339,10 @@ function buildSummaryMetrics(
   };
 }
 
-/**
- * [프록시 어댑터 1] 한국공항공사(KAC) 실시간 항공기 운항정보 조회
- */
 async function fetchKacFlights(): Promise<RadarResponse<FlightRecord[]> | null> {
-  if (!PROXY_BASE_URL) return null;
   try {
     const res = await fetchFromProxy<{ items?: FlightItem[] }>('/api/flights');
+    if (res.cacheStatus === 'UNCONFIGURED') return null;
     const items = Array.isArray(res.payload?.items) ? res.payload.items : null;
     if (!items || items.length === 0) return null;
     return {
@@ -372,13 +356,10 @@ async function fetchKacFlights(): Promise<RadarResponse<FlightRecord[]> | null> 
   }
 }
 
-/**
- * [프록시 어댑터 2] 한국해양교통안전공단(KOMSA) 여객선 운항정보 조회
- */
 async function fetchKomsaFerries(): Promise<RadarResponse<FerryRoute[]> | null> {
-  if (!PROXY_BASE_URL) return null;
   try {
     const res = await fetchFromProxy<{ items?: FerryItem[] }>('/api/ferries');
+    if (res.cacheStatus === 'UNCONFIGURED') return null;
     const items = Array.isArray(res.payload?.items) ? res.payload.items : null;
     if (!items || items.length === 0) return null;
     return {
@@ -392,21 +373,18 @@ async function fetchKomsaFerries(): Promise<RadarResponse<FerryRoute[]> | null> 
   }
 }
 
-/**
- * [프록시 어댑터 3] 기상청 단기예보 / 기상특보 조회
- */
 async function fetchKmaWeather(): Promise<RadarResponse<{
-  summary?: WeatherWarningSummary;
+  summary?: WeatherWarningSummary | null;
   regions?: RegionalWeather[];
   advisories?: WeatherAdvisory[];
 }> | null> {
-  if (!PROXY_BASE_URL) return null;
   try {
     const res = await fetchFromProxy<{
-      summary?: WeatherWarningSummary;
+      summary?: WeatherWarningSummary | null;
       regions?: RegionalWeather[];
       advisories?: WeatherAdvisory[];
     }>('/api/weather');
+    if (res.cacheStatus === 'UNCONFIGURED' || !res.payload?.regions?.length) return null;
     return {
       data: res.payload,
       updatedAtKst: res.updatedAtKst,
@@ -420,21 +398,23 @@ async function fetchKmaWeather(): Promise<RadarResponse<{
 
 /**
  * 대시보드 통합 조회 함수
- * - VITE_PROXY_BASE_URL 설정 시 Cloud Run 프록시에서 실데이터를 우선 조회합니다.
- * - 미설정 또는 타임아웃/장애 시 현실적인 Mock 데이터로 안전 폴백합니다.
+ * - preferLive=true(기본): 동일 출처 /api/* 프록시에서 실데이터를 우선 조회합니다.
+ * - API 키 미설정/타임아웃/장애 시 Mock 데이터로 안전 폴백합니다.
+ * - 사용자가 시나리오 토글(맑음/강풍/태풍)을 직접 누른 경우(preferLive=false) 즉시 해당 데모 시나리오를 표시합니다.
  */
 export async function fetchJejuLiveStatus(
-  scenario: ScenarioMode = 'caution'
+  scenario: ScenarioMode = 'caution',
+  preferLive: boolean = true
 ): Promise<JejuLiveSnapshot> {
   let flightsRes: RadarResponse<FlightRecord[]> | null = null;
   let ferriesRes: RadarResponse<FerryRoute[]> | null = null;
   let weatherRes: RadarResponse<{
-    summary?: WeatherWarningSummary;
+    summary?: WeatherWarningSummary | null;
     regions?: RegionalWeather[];
     advisories?: WeatherAdvisory[];
   }> | null = null;
 
-  if (PROXY_BASE_URL) {
+  if (preferLive) {
     [flightsRes, ferriesRes, weatherRes] = await Promise.all([
       fetchKacFlights(),
       fetchKomsaFerries(),
@@ -448,10 +428,10 @@ export async function fetchJejuLiveStatus(
   const resolvedRegions = weatherRes?.data.regions?.length
     ? weatherRes.data.regions
     : raw.weatherRegions;
-  const resolvedAdvisories = weatherRes?.data.advisories ?? raw.advisories;
+  const resolvedAdvisories = weatherRes ? (weatherRes.data.advisories ?? []) : raw.advisories;
 
   const isLiveResolved = Boolean(flightsRes || ferriesRes || weatherRes);
-  const proxySummary = weatherRes?.data.summary;
+  const proxySummary = weatherRes?.data.summary ?? null;
   const summary = buildSummaryMetrics(resolvedFlights, resolvedFerries, resolvedAdvisories);
   const guidanceLines = proxySummary?.guideMessage
     ? [proxySummary.guideMessage]
