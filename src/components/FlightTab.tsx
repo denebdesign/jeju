@@ -99,7 +99,7 @@ export function FlightTab({ flights }: FlightTabProps) {
           </div>
 
           {/* Search input */}
-          <div className="relative flex-1 sm:max-w-xs">
+          <div className="relative flex-1 sm:max-w-sm">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"
@@ -108,7 +108,7 @@ export function FlightTab({ flights }: FlightTabProps) {
               type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="편명이나 항공사로 찾아보세요 (예: KE1204, 대한항공)"
+              placeholder="편명·항공사 검색 (예: KE1204, 대한항공)"
               aria-label="편명이나 항공사로 검색"
               className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-[#0284C7] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0284C7]/20"
             />

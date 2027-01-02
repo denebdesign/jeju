@@ -97,15 +97,35 @@ function sanitizeErrorReason(err: unknown): string {
   if (!(err instanceof Error)) return 'UNKNOWN_ERROR';
   if (err.name === 'AbortError') return 'UPSTREAM_TIMEOUT';
   const msg = err.message || 'ERROR';
-  // 키가 섞일 가능성을 원천 차단하기 위해 짧은 상태 코드/영문·숫자·밑줄·콜론만 허용
-  const cleaned = msg.replace(/[^A-Za-z0-9_:.\-\s]/g, '').trim().slice(0, 64);
+  // 키가 섞일 가능성을 원천 차단하기 위해 짧은 상태 코드/영문·숫자·밑줄·콜론·파이프만 허용
+  const cleaned = msg.replace(/[^A-Za-z0-9_:.\-|/\s]/g, '').trim().slice(0, 96);
   return cleaned || 'UPSTREAM_ERROR';
 }
 
+/** 키/인증 관련 오류인지 판별 (404/400 파라미터 오류 시 불필요한 키 재시도 방지) */
+function isLikelyAuthError(err: unknown): boolean {
+  const code = sanitizeErrorReason(err);
+  return (
+    code.includes('HTTP_401') ||
+    code.includes('HTTP_403') ||
+    code.includes('PORTAL_20') ||
+    code.includes('PORTAL_30') ||
+    code.includes('PORTAL_31') ||
+    code.includes('PORTAL_32') ||
+    code.includes('SERVICE_KEY') ||
+    code.includes('ERR_SERVICE') ||
+    code.includes('UNREGISTERED')
+  );
+}
+
 /** 타임아웃 포함 외부 공공 API 호출 (허용된 공식 공공 호스트만 사용) */
-async function fetchExternalText(url: string, accept: string): Promise<string> {
+async function fetchExternalText(
+  url: string,
+  accept: string,
+  timeoutMs: number = FETCH_TIMEOUT_MS
+): Promise<string> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -115,14 +135,22 @@ async function fetchExternalText(url: string, accept: string): Promise<string> {
       },
     });
     if (!res.ok) {
-      throw new Error(`HTTP_${res.status}`);
+      let bodyHint = '';
+      try {
+        const errBody = await res.text();
+        const portalErr = extractPortalErrorCode(errBody);
+        if (portalErr) bodyHint = `_${portalErr}`;
+      } catch {
+        // ignore body read error
+      }
+      throw new Error(`HTTP_${res.status}${bodyHint}`);
     }
     return await res.text();
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
       throw err;
     }
-    if (err instanceof Error && /^HTTP_\d+$/.test(err.message)) {
+    if (err instanceof Error && /^HTTP_\d+/.test(err.message)) {
       throw err;
     }
     const causeCode =
@@ -161,20 +189,174 @@ function extractXmlValue(block: string, tag: string): string {
 }
 
 function extractPortalErrorCode(bodyText: string): string | null {
+  const trimmed = bodyText.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      const resp = (parsed.response ?? parsed) as Record<string, unknown>;
+      const header = (resp.header ?? {}) as Record<string, unknown>;
+      const code = String(header.resultCode ?? parsed.resultCode ?? '');
+      const msg = String(header.resultMsg ?? parsed.resultMsg ?? parsed.errMsg ?? '');
+      if (code && code !== '00' && code !== '0') {
+        return `CODE_${code}${msg ? `_${msg.replace(/[^A-Za-z0-9_]/g, '').slice(0, 18)}` : ''}`;
+      }
+      const openErr = (parsed.OpenAPI_ServiceResponse as Record<string, unknown> | undefined)
+        ?.cmmMsgHeader as Record<string, unknown> | undefined;
+      if (openErr?.returnReasonCode && String(openErr.returnReasonCode) !== '00') {
+        const rc = String(openErr.returnReasonCode);
+        const rm = String(openErr.returnAuthMsg ?? openErr.errMsg ?? '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 18);
+        return `PORTAL_${rc}${rm ? `_${rm}` : ''}`;
+      }
+    } catch {
+      // fall through to XML check
+    }
+  }
   const returnReasonCode = extractXmlValue(bodyText, 'returnReasonCode');
   const resultCode = extractXmlValue(bodyText, 'resultCode');
   const errMsg = extractXmlValue(bodyText, 'errMsg');
   const returnAuthMsg = extractXmlValue(bodyText, 'returnAuthMsg');
   if (returnReasonCode && returnReasonCode !== '00') {
-    return `PORTAL_${returnReasonCode}_${(returnAuthMsg || errMsg || 'ERR').slice(0, 32)}`;
+    return `PORTAL_${returnReasonCode}_${(returnAuthMsg || errMsg || 'ERR').replace(/[^A-Za-z0-9_]/g, '').slice(0, 20)}`;
   }
-  if (resultCode && resultCode !== '00') {
+  if (resultCode && resultCode !== '00' && resultCode !== '0') {
     return `CODE_${resultCode}`;
   }
   if (errMsg) {
-    return `ERR_${errMsg.slice(0, 32)}`;
+    return `ERR_${errMsg.replace(/[^A-Za-z0-9_]/g, '').slice(0, 20)}`;
   }
   return null;
+}
+
+type GenericRecord = Record<string, string>;
+
+/** XML 단일 블록 내 모든 단순 리프 태그를 key-value 맵으로 변환 */
+function xmlBlockToRecord(block: string): GenericRecord {
+  const rec: GenericRecord = {};
+  const regex = /<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>([^<]*(?:<!\[CDATA\[[\s\S]*?\]\]>[^<]*)*)<\/\1>/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(block)) !== null) {
+    const key = match[1];
+    const val = match[2]
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .trim();
+    rec[key] = val;
+  }
+  return rec;
+}
+
+function normalizeJsonRecord(raw: unknown): GenericRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: GenericRecord = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      out[k] = String(v).trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * JSON/XML 공용 레코드 추출기
+ * - 배열·단일객체 모두 대응
+ * - 실패 시 값(Value) 없이 키 이름(Structure Hint)만 안전하게 반환
+ */
+function parseRecordsFromBody(bodyText: string): {
+  records: GenericRecord[];
+  errorCode: string | null;
+  shapeHint: string;
+} {
+  const trimmed = bodyText.trim();
+  const portalErr = extractPortalErrorCode(trimmed);
+  if (portalErr) {
+    return { records: [], errorCode: portalErr, shapeHint: portalErr };
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed)) {
+        const recs = parsed.map(normalizeJsonRecord).filter((r): r is GenericRecord => Boolean(r));
+        return { records: recs, errorCode: null, shapeHint: `ARR_${recs.length}` };
+      }
+      const obj = parsed as Record<string, unknown>;
+      const resp = (obj.response && typeof obj.response === 'object'
+        ? obj.response
+        : obj) as Record<string, unknown>;
+      const body = (resp.body && typeof resp.body === 'object'
+        ? resp.body
+        : resp) as Record<string, unknown>;
+      const bodyItems = body.items;
+
+      let candidate: unknown = null;
+      if (Array.isArray(bodyItems)) {
+        candidate = bodyItems;
+      } else if (bodyItems && typeof bodyItems === 'object') {
+        const item = (bodyItems as Record<string, unknown>).item;
+        candidate = item ?? bodyItems;
+      } else if (Array.isArray(obj.data)) {
+        candidate = obj.data;
+      } else if (Array.isArray(obj.items)) {
+        candidate = obj.items;
+      } else if (Array.isArray(obj.list)) {
+        candidate = obj.list;
+      } else if (Array.isArray(obj.result)) {
+        candidate = obj.result;
+      } else if (obj.data && typeof obj.data === 'object') {
+        candidate = obj.data;
+      }
+
+      const list = Array.isArray(candidate)
+        ? candidate
+        : candidate && typeof candidate === 'object'
+        ? [candidate]
+        : [];
+      const recs = list.map(normalizeJsonRecord).filter((r): r is GenericRecord => Boolean(r));
+      const keys = Object.keys(obj)
+        .slice(0, 4)
+        .map((k) => k.replace(/[^A-Za-z0-9_]/g, '').slice(0, 12))
+        .join('_');
+      return {
+        records: recs,
+        errorCode: null,
+        shapeHint: recs.length > 0 ? `N_${recs.length}` : `KEYS_${keys || 'EMPTY'}`,
+      };
+    } catch {
+      return { records: [], errorCode: 'BAD_JSON', shapeHint: 'BAD_JSON' };
+    }
+  }
+
+  // XML fallback
+  const itemBlocks = extractXmlBlocks(trimmed, 'item');
+  const rowBlocks = itemBlocks.length > 0 ? itemBlocks : extractXmlBlocks(trimmed, 'row');
+  const recs = rowBlocks
+    .map(xmlBlockToRecord)
+    .filter((r) => Object.keys(r).length > 0);
+  const rootTag = trimmed.match(/<([A-Za-z0-9_:-]+)(?:\s|>)/)?.[1] ?? 'NO_TAG';
+  return {
+    records: recs,
+    errorCode: null,
+    shapeHint: recs.length > 0 ? `XML_${recs.length}` : `XML_${rootTag.slice(0, 16)}`,
+  };
+}
+
+/** 대소문자 무시 필드 별칭 조회 */
+function pickField(record: GenericRecord, aliases: string[]): string {
+  for (const name of aliases) {
+    if (record[name]) return record[name];
+  }
+  const lowerEntries = Object.entries(record).map(([k, v]) => [k.toLowerCase(), v] as const);
+  for (const name of aliases) {
+    const target = name.toLowerCase();
+    const found = lowerEntries.find(([k, v]) => k === target && v);
+    if (found) return found[1];
+  }
+  return '';
 }
 
 function formatHhmm(raw: string): string {
@@ -265,76 +447,192 @@ function getKmaAdvisoryDates(date: Date = new Date()): { fromTmFc: string; toTmF
 }
 
 // ------------------------------------------------------------------
-// 1. 한국공항공사(KAC) 실시간 항공기 운항정보 조회
+// 1. 한국공항공사(KAC) 실시간 항공기 운항정보 조회_GW (B551178/flight-status)
 // ------------------------------------------------------------------
+function mapKacFlightRecord(
+  rec: GenericRecord,
+  index: number,
+  forcedDirection?: 'departure' | 'arrival'
+) {
+  const flightNo =
+    pickField(rec, ['airFln', 'flightNum', 'fltNo', 'fltId', 'flightNo', 'flightNumber']) ||
+    `FLT${index}`;
+  const airline =
+    pickField(rec, ['airlineKorean', 'airlineKor', 'alNm', 'airline', 'airlineName']) || '항공사';
+  const boardingRaw = pickField(rec, [
+    'boardingKor',
+    'depAirport',
+    'depAptNm',
+    'depAirportNm',
+    'depCityNm',
+    'origin',
+    'startAirport',
+    'schDeptCityCode',
+    'depAirportCode',
+  ]);
+  const arrivedRaw = pickField(rec, [
+    'arrivedKor',
+    'arrAirport',
+    'arrAptNm',
+    'arrAirportNm',
+    'arrCityNm',
+    'destination',
+    'endAirport',
+    'schArvCityCode',
+    'arrAirportCode',
+  ]);
+
+  const isDepFromJeju =
+    forcedDirection === 'departure' ||
+    boardingRaw.includes('제주') ||
+    boardingRaw.toUpperCase() === 'CJU';
+  const direction: 'departure' | 'arrival' = isDepFromJeju ? 'departure' : 'arrival';
+
+  const boardingKor = boardingRaw || (direction === 'departure' ? '제주' : '국내선');
+  const arrivedKor = arrivedRaw || (direction === 'arrival' ? '제주' : '국내선');
+
+  const std = formatHhmm(
+    pickField(rec, ['std', 'sta', 'schTime', 'planTm', 'scheduleTime', 'depTime', 'arrTime'])
+  );
+  const etdRaw = pickField(rec, ['etd', 'eta', 'estTime', 'chgTm', 'estimatedTime']);
+  const etd = etdRaw ? formatHhmm(etdRaw) : undefined;
+  const gate = pickField(rec, ['gate', 'boardingBridge', 'gateNo']) || undefined;
+  const rmkKor = pickField(rec, [
+    'rmkKor',
+    'remark',
+    'rmk',
+    'status',
+    'flightStatus',
+    'operStatus',
+    'delayReason',
+  ]);
+  const mapped = normalizeFlightStatus(rmkKor);
+  const otherAirport = direction === 'departure' ? arrivedKor : boardingKor;
+  const routeCategory = normalizeRouteCategory(otherAirport);
+
+  return {
+    id: `${direction}-${flightNo}-${std}-${index}`,
+    flightNo,
+    airline,
+    direction,
+    route: `${boardingKor} → ${arrivedKor}`,
+    destination: routeCategory,
+    scheduledTime: std,
+    estimatedTime: etd && etd !== std ? etd : undefined,
+    gate,
+    status: mapped.status,
+    reason:
+      mapped.status === '결항' || mapped.status === '지연'
+        ? pickField(rec, ['delayReason', 'rmkKor', 'remark']) ||
+          (mapped.status === '결항' ? '운항 통제 또는 기상 사유' : '운항 지연')
+        : undefined,
+  };
+}
+
 async function loadKacFlights() {
   const keyVariants = buildServiceKeyVariants(KAC_FLIGHT_API_KEY);
-  const baseUrls = [
-    'https://openapi.airport.co.kr/service/rest/FlightStatusList/getFlightStatusList',
-    'http://openapi.airport.co.kr/service/rest/FlightStatusList/getFlightStatusList',
-  ];
+  const { toTmFc: todayYmd } = getKmaAdvisoryDates();
+  const base = 'https://apis.data.go.kr/B551178/flight-status';
+  const PROBE_TIMEOUT_MS = 4500;
+  const diag: string[] = [];
 
-  let lastError: unknown = new Error('KAC_EMPTY');
-
-  for (const baseUrl of baseUrls) {
-    for (const key of keyVariants) {
-      try {
-        const fetchDirection = async (ioType: 'O' | 'I') => {
-          const url = `${baseUrl}?serviceKey=${key}&schAirCode=CJU&schIOType=${ioType}&numOfRows=40&pageNo=1`;
-          const xml = await fetchExternalText(url, 'application/xml, text/xml');
-          const portalErr = extractPortalErrorCode(xml);
-          if (portalErr) {
-            throw new Error(`KAC_${portalErr}`);
-          }
-          const items = extractXmlBlocks(xml, 'item');
-          return items.map((block, index) => {
-            const flightNo = extractXmlValue(block, 'airFln') || `FLT${index}`;
-            const airline = extractXmlValue(block, 'airlineKorean') || '항공사';
-            const boardingKor =
-              extractXmlValue(block, 'boardingKor') || (ioType === 'O' ? '제주' : '기타');
-            const arrivedKor =
-              extractXmlValue(block, 'arrivedKor') || (ioType === 'I' ? '제주' : '기타');
-            const std = formatHhmm(extractXmlValue(block, 'std'));
-            const etdRaw = extractXmlValue(block, 'etd');
-            const etd = etdRaw ? formatHhmm(etdRaw) : undefined;
-            const gate = extractXmlValue(block, 'gate') || undefined;
-            const rmkKor = extractXmlValue(block, 'rmkKor') || '';
-            const mapped = normalizeFlightStatus(rmkKor);
-            const otherAirport = ioType === 'O' ? arrivedKor : boardingKor;
-            const routeCategory = normalizeRouteCategory(otherAirport);
-
-            return {
-              id: `${ioType}-${flightNo}-${std}-${index}`,
-              flightNo,
-              airline,
-              direction: ioType === 'O' ? ('departure' as const) : ('arrival' as const),
-              route: `${boardingKor} → ${arrivedKor}`,
-              destination: routeCategory,
-              scheduledTime: std,
-              estimatedTime: etd && etd !== std ? etd : undefined,
-              gate,
-              status: mapped.status,
-              reason:
-                mapped.status === '결항' || mapped.status === '지연'
-                  ? rmkKor || (mapped.status === '결항' ? '운항 통제 또는 기상 사유' : '운항 지연')
-                  : undefined,
-            };
-          });
-        };
-
-        const [departures, arrivals] = await Promise.all([fetchDirection('O'), fetchDirection('I')]);
-        const combined = [...departures, ...arrivals];
-        if (combined.length === 0) {
-          throw new Error('KAC_EMPTY_LIST');
-        }
-        return combined;
-      } catch (err) {
-        lastError = err;
+  const fetchList = async (label: string, url: string) => {
+    try {
+      const text = await fetchExternalText(
+        url,
+        'application/json, application/xml, text/xml',
+        PROBE_TIMEOUT_MS
+      );
+      const parsed = parseRecordsFromBody(text);
+      if (parsed.errorCode) {
+        throw new Error(`${label}:${parsed.errorCode}`);
       }
+      return parsed;
+    } catch (err) {
+      const reason = sanitizeErrorReason(err);
+      throw new Error(reason.startsWith(`${label}:`) ? reason : `${label}:${reason}`);
     }
+  };
+
+  for (let ki = 0; ki < keyVariants.length; ki++) {
+    const key = keyVariants[ki];
+    let sawAuthError = false;
+
+    // 1) 출발(/depart) + 도착(/arrival) 병렬 조회
+    const [depSettled, arrSettled] = await Promise.allSettled([
+      fetchList(
+        'DEP',
+        `${base}/depart?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=40&pageNo=1&_type=json`
+      ),
+      fetchList(
+        'ARR',
+        `${base}/arrival?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=40&pageNo=1&_type=json`
+      ),
+    ]);
+    const depRecords =
+      depSettled.status === 'fulfilled'
+        ? depSettled.value.records.map((r, i) => mapKacFlightRecord(r, i, 'departure'))
+        : [];
+    const arrRecords =
+      arrSettled.status === 'fulfilled'
+        ? arrSettled.value.records.map((r, i) => mapKacFlightRecord(r, i, 'arrival'))
+        : [];
+    const combined = [...depRecords, ...arrRecords];
+    if (combined.length > 0) return combined;
+    if (depSettled.status === 'rejected') {
+      diag.push(sanitizeErrorReason(depSettled.reason));
+      if (isLikelyAuthError(depSettled.reason)) sawAuthError = true;
+    } else if (arrSettled.status === 'rejected') {
+      diag.push(sanitizeErrorReason(arrSettled.reason));
+      if (isLikelyAuthError(arrSettled.reason)) sawAuthError = true;
+    } else {
+      diag.push(`DA:${depSettled.value.shapeHint}_${arrSettled.value.shapeHint}`);
+    }
+
+    // 2) 실시간 상세(/info) 조회 (출도착 통합)
+    try {
+      const infoRes = await fetchList(
+        'INF',
+        `${base}/info?serviceKey=${key}&schDate=${todayYmd}&schAirCode=CJU&schAirportCode=CJU&numOfRows=80&pageNo=1&_type=json`
+      );
+      const jejuRecords = infoRes.records.filter((r) => {
+        const joined = Object.values(r).join(' ');
+        return joined.includes('제주') || joined.toUpperCase().includes('CJU');
+      });
+      const source = jejuRecords.length > 0 ? jejuRecords : infoRes.records;
+      if (source.length > 0) {
+        return source.slice(0, 80).map((r, i) => mapKacFlightRecord(r, i));
+      }
+      diag.push(`INF:${infoRes.shapeHint}`);
+    } catch (err) {
+      diag.push(sanitizeErrorReason(err));
+      if (isLikelyAuthError(err)) sawAuthError = true;
+    }
+
+    // 3) 면세점용 실시간 조회(/taxfree) 폴백
+    try {
+      const tfRes = await fetchList(
+        'TF',
+        `${base}/taxfree?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=60&pageNo=1&_type=json`
+      );
+      const jejuRecords = tfRes.records.filter((r) => {
+        const joined = Object.values(r).join(' ');
+        return joined.includes('제주') || joined.toUpperCase().includes('CJU');
+      });
+      if (jejuRecords.length > 0) {
+        return jejuRecords.slice(0, 80).map((r, i) => mapKacFlightRecord(r, i));
+      }
+      diag.push(`TF:${tfRes.shapeHint}`);
+    } catch (err) {
+      diag.push(sanitizeErrorReason(err));
+      if (isLikelyAuthError(err)) sawAuthError = true;
+    }
+
+    // 인증키 오류가 아닐 때 불필요한 두 번째 키 시도는 생략해 타임아웃 방지
+    if (!sawAuthError) break;
   }
 
-  throw lastError;
+  throw new Error(diag.slice(0, 3).join('|') || 'KAC_EMPTY');
 }
 
 // ------------------------------------------------------------------
@@ -515,126 +813,174 @@ async function loadKmaWeather() {
 }
 
 // ------------------------------------------------------------------
-// 3. 한국해양교통안전공단(KOMSA) 여객선 운항정보 조회
+// 3. 한국해양교통안전공단(KOMSA) 여객선 운항상태 정보 (B554035/ferry-route-info-v4)
 // ------------------------------------------------------------------
 async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
   const { toTmFc: todayYmd } = getKmaAdvisoryDates();
-  const endpoints = [
-    (k: string) =>
-      `https://apis.data.go.kr/1192000/selectOperationInfoList/getOperationInfoList?serviceKey=${k}&type=json&numOfRows=50&pageNo=1`,
-    (k: string) =>
-      `https://apis.data.go.kr/B554035/oprt-schd-info-v2/getOprtSchdInfo?serviceKey=${k}&type=json&numOfRows=50&pageNo=1&depDt=${todayYmd}`,
+  const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4';
+  const PROBE_TIMEOUT_MS = 4500;
+  const diag: string[] = [];
+
+  const candidates: Array<{ label: string; buildUrl: (key: string) => string }> = [
+    {
+      label: 'V4',
+      buildUrl: (k) =>
+        `${base}/get-ferry-route-info-v4?serviceKey=${k}&type=json&numOfRows=300&pageNo=1&depDt=${todayYmd}`,
+    },
+    {
+      label: 'CAM',
+      buildUrl: (k) =>
+        `${base}/getFerryRouteInfo?serviceKey=${k}&type=json&numOfRows=300&pageNo=1`,
+    },
+    {
+      label: 'ROOT',
+      buildUrl: (k) => `${base}?serviceKey=${k}&type=json&numOfRows=300&pageNo=1`,
+    },
   ];
-  let lastError: unknown = new Error('KOMSA_FAILED');
 
-  for (const buildUrl of endpoints) {
-    for (const key of keyVariants) {
+  const jejuKeywords = [
+    '제주',
+    '우도',
+    '성산',
+    '종달',
+    '마라도',
+    '가파도',
+    '모슬포',
+    '송악산',
+    '추자',
+    '화순',
+    '애월',
+    '비양도',
+  ];
+
+  for (let ki = 0; ki < keyVariants.length; ki++) {
+    const key = keyVariants[ki];
+    let sawAuthError = false;
+
+    for (const candidate of candidates) {
       try {
-        const url = buildUrl(key);
-        const text = await fetchExternalText(url, 'application/json, application/xml, text/xml');
-
-        const isJson = text.trim().startsWith('{') || text.trim().startsWith('[');
-        let rawItems: Array<Record<string, string>> = [];
-
-        if (isJson) {
-          const parsed = JSON.parse(text) as {
-            response?: {
-              header?: { resultCode?: string };
-              body?: { items?: { item?: Array<Record<string, string>> } | Array<Record<string, string>> };
-            };
-            items?: Array<Record<string, string>>;
-          };
-          const code = parsed.response?.header?.resultCode;
-          if (code && code !== '00') {
-            throw new Error(`KOMSA_CODE_${code}`);
-          }
-          const bodyItems = parsed.response?.body?.items;
-          if (Array.isArray(bodyItems)) {
-            rawItems = bodyItems;
-          } else {
-            rawItems = bodyItems?.item ?? parsed.items ?? [];
-          }
-        } else {
-          const portalErr = extractPortalErrorCode(text);
-          if (portalErr) {
-            throw new Error(`KOMSA_${portalErr}`);
-          }
-          const blocks = extractXmlBlocks(text, 'item');
-          rawItems = blocks.map((b) => ({
-            routeNm:
-              extractXmlValue(b, 'routeNm') ||
-              extractXmlValue(b, 'wlnm') ||
-              extractXmlValue(b, 'oprtRouteNm') ||
-              extractXmlValue(b, 'licRouteNm'),
-            depPort:
-              extractXmlValue(b, 'depPort') ||
-              extractXmlValue(b, 'strtPortNm') ||
-              extractXmlValue(b, 'depNm'),
-            arrPort:
-              extractXmlValue(b, 'arrPort') ||
-              extractXmlValue(b, 'endPortNm') ||
-              extractXmlValue(b, 'arrNm'),
-            opStatus:
-              extractXmlValue(b, 'opStatus') ||
-              extractXmlValue(b, 'operStatus') ||
-              extractXmlValue(b, 'ctrlYn') ||
-              extractXmlValue(b, 'rmk'),
-            firstTm: extractXmlValue(b, 'firstTm') || extractXmlValue(b, 'depTime'),
-            lastTm: extractXmlValue(b, 'lastTm') || extractXmlValue(b, 'arrTime'),
-            reason:
-              extractXmlValue(b, 'ctrlReason') ||
-              extractXmlValue(b, 'ctrlRsn') ||
-              extractXmlValue(b, 'reason'),
-          }));
+        const text = await fetchExternalText(
+          candidate.buildUrl(key),
+          'application/json, application/xml, text/xml',
+          PROBE_TIMEOUT_MS
+        );
+        const parsed = parseRecordsFromBody(text);
+        if (parsed.errorCode) {
+          throw new Error(`${candidate.label}:${parsed.errorCode}`);
+        }
+        if (parsed.records.length === 0) {
+          diag.push(`${candidate.label}:${parsed.shapeHint}`);
+          continue;
         }
 
-        const jejuKeywords = [
-          '제주',
-          '우도',
-          '성산',
-          '종달',
-          '마라도',
-          '가파도',
-          '모슬포',
-          '송악산',
-          '추자',
-        ];
-        const filtered = rawItems.filter((it) => {
+        const filtered = parsed.records.filter((it) => {
           const joined = Object.values(it).join(' ');
           return jejuKeywords.some((kw) => joined.includes(kw));
         });
 
         if (filtered.length === 0) {
-          throw new Error('KOMSA_EMPTY_JEJU_ROUTES');
+          diag.push(`${candidate.label}:NO_JEJU_N${parsed.records.length}`);
+          continue;
         }
 
-        return filtered.slice(0, 8).map((it, idx) => {
-          const statusRaw = String(it.opStatus ?? it.operStatus ?? it.ctrlYn ?? it.rmk ?? '');
+        return filtered.slice(0, 10).map((it, idx) => {
+          const statusRaw = pickField(it, [
+            'oprtStatus',
+            'opStatus',
+            'operStatus',
+            'oprtStsNm',
+            'oprtSts',
+            'ctrlYn',
+            'ctlYn',
+            'status',
+            'rmk',
+            '운항상태',
+            '통제여부',
+            '비고',
+          ]);
           let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
           if (statusRaw.includes('통제') && statusRaw.includes('부분')) status = '부분통제';
-          else if (statusRaw.includes('결항') || statusRaw.includes('통제') || statusRaw === 'Y')
+          else if (
+            statusRaw.includes('결항') ||
+            statusRaw.includes('통제') ||
+            statusRaw.includes('비운항') ||
+            statusRaw === 'Y'
+          ) {
             status = '전면통제';
-          else if (statusRaw.includes('종료') || statusRaw.includes('마감')) status = '운항종료';
-          else if (statusRaw.includes('정상') || statusRaw === 'N') status = '정상운항';
+          } else if (statusRaw.includes('종료') || statusRaw.includes('마감')) {
+            status = '운항종료';
+          } else if (statusRaw.includes('정상') || statusRaw.includes('운항') || statusRaw === 'N') {
+            status = '정상운항';
+          }
 
+          const depPort = pickField(it, [
+            'depPort',
+            'depNm',
+            'strtPortNm',
+            'dptPortNm',
+            'startPortNm',
+            'depHarborNm',
+            '출항지명',
+            '출발항',
+          ]);
+          const arrPort = pickField(it, [
+            'arrPort',
+            'arrNm',
+            'endPortNm',
+            'dstPortNm',
+            'arrHarborNm',
+            'portCallNm',
+            '도착지명',
+            '도착항',
+            '기항지명',
+          ]);
+          const shipName = pickField(it, ['shipNm', 'ferryNm', 'vsslNm', '여객선명']);
           const routeName =
-            it.routeNm ||
-            it.oprtRouteNm ||
-            it.licRouteNm ||
-            (it.depPort && it.arrPort ? `${it.depPort} ↔ ${it.arrPort}` : `제주 항로 ${idx + 1}`);
+            pickField(it, [
+              'oprtRouteNm',
+              'lcnsRouteNm',
+              'routeNm',
+              'wlnm',
+              '운항항로명',
+              '면허항로명',
+              '항로명',
+            ]) ||
+            (depPort && arrPort ? `${depPort} ↔ ${arrPort}` : shipName || `제주 항로 ${idx + 1}`);
+
+          const firstTm = pickField(it, [
+            'firstTm',
+            'depTm',
+            'depTime',
+            'dptTm',
+            '출항시각',
+            '여객선출발시각',
+          ]);
+          const lastTm = pickField(it, [
+            'lastTm',
+            'arrTm',
+            'arrTime',
+            '여객선도착시각',
+          ]);
+          const reason = pickField(it, [
+            'ctrlReason',
+            'ctrlRsn',
+            'ctlRsn',
+            'reason',
+            '통제사유',
+          ]);
 
           return {
             id: `komsa-${idx}`,
             routeName,
             ports:
-              it.depPort && it.arrPort
-                ? `${it.depPort} · ${it.arrPort}`
-                : it.depNm || '제주 연안여객터미널',
+              depPort && arrPort
+                ? `${depPort} · ${arrPort}`
+                : depPort || shipName || '제주 연안여객터미널',
             status,
-            firstBoat: formatHhmm(String(it.firstTm ?? it.depTime ?? '08:00')),
-            lastBoat: formatHhmm(String(it.lastTm ?? it.arrTime ?? '17:00')),
-            reason: it.reason || it.ctrlRsn || undefined,
+            firstBoat: formatHhmm(firstTm || '08:00'),
+            lastBoat: formatHhmm(lastTm || '17:00'),
+            reason: reason || undefined,
             notice:
               status === '운항종료'
                 ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
@@ -643,12 +989,16 @@ async function loadKomsaFerries() {
           };
         });
       } catch (err) {
-        lastError = err;
+        const reason = sanitizeErrorReason(err);
+        diag.push(reason.startsWith(`${candidate.label}:`) ? reason : `${candidate.label}:${reason}`);
+        if (isLikelyAuthError(err)) sawAuthError = true;
       }
     }
+
+    if (!sawAuthError) break;
   }
 
-  throw lastError;
+  throw new Error(diag.slice(0, 3).join('|') || 'KOMSA_EMPTY');
 }
 
 // ------------------------------------------------------------------
