@@ -589,20 +589,43 @@ async function loadKacFlights() {
     }
   };
 
+  const isParamError = (err: unknown) => {
+    const code = sanitizeErrorReason(err);
+    return code.includes('NOT_MANAGE_PARAM') || code.includes('CODE_132') || code.includes('HTTP_400');
+  };
+
   for (let ki = 0; ki < keyVariants.length; ki++) {
     const key = keyVariants[ki];
     let sawAuthError = false;
 
-    // 1) 출발(/depart) + 도착(/arrival) 병렬 조회
+    // 1) 출발(/depart) + 도착(/arrival) 병렬 조회 (지원되지 않는 파라미터 오류 시 최소 파라미터 재시도)
+    const depQueries = [
+      `${base}/depart?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=40&pageNo=1&_type=json`,
+      `${base}/depart?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU`,
+      `${base}/depart?serviceKey=${key}&numOfRows=40&pageNo=1`,
+    ];
+    const arrQueries = [
+      `${base}/arrival?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=40&pageNo=1&_type=json`,
+      `${base}/arrival?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU`,
+      `${base}/arrival?serviceKey=${key}&numOfRows=40&pageNo=1`,
+    ];
+
+    const fetchWithParamFallback = async (label: string, urls: string[]) => {
+      let lastErr: unknown = new Error(`${label}:EMPTY`);
+      for (const url of urls) {
+        try {
+          return await fetchList(label, url);
+        } catch (err) {
+          lastErr = err;
+          if (!isParamError(err)) throw err;
+        }
+      }
+      throw lastErr;
+    };
+
     const [depSettled, arrSettled] = await Promise.allSettled([
-      fetchList(
-        'DEP',
-        `${base}/depart?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=40&pageNo=1&_type=json`
-      ),
-      fetchList(
-        'ARR',
-        `${base}/arrival?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=40&pageNo=1&_type=json`
-      ),
+      fetchWithParamFallback('DEP', depQueries),
+      fetchWithParamFallback('ARR', arrQueries),
     ]);
     const depRecords =
       depSettled.status === 'fulfilled'
@@ -630,10 +653,11 @@ async function loadKacFlights() {
 
     // 2) 실시간 상세(/info) 조회 (출도착 통합)
     try {
-      const infoRes = await fetchList(
-        'INF',
-        `${base}/info?serviceKey=${key}&schDate=${todayYmd}&schAirCode=CJU&schAirportCode=CJU&numOfRows=80&pageNo=1&_type=json`
-      );
+      const infoRes = await fetchWithParamFallback('INF', [
+        `${base}/info?serviceKey=${key}&schDate=${todayYmd}&schAirCode=CJU&numOfRows=80&pageNo=1&_type=json`,
+        `${base}/info?serviceKey=${key}&schAirCode=CJU`,
+        `${base}/info?serviceKey=${key}&numOfRows=80&pageNo=1`,
+      ]);
       const jejuRecords = infoRes.records.filter((r) => {
         const joined = Object.values(r).join(' ');
         return joined.includes('제주') || joined.toUpperCase().includes('CJU');
@@ -840,17 +864,27 @@ async function loadKmaWeather() {
 // ------------------------------------------------------------------
 async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
-  const { toTmFc: todayYmd } = getKmaAdvisoryDates();
-  const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4';
+  const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4/get-ferry-route-info-v4';
   const PROBE_TIMEOUT_MS = 8000;
   const diag: string[] = [];
 
-  // 확인된 실제 오퍼레이션 경로(/get-ferry-route-info-v4)만 단일 호출
+  // CODE_132_NOT_MANAGE_PARAM 방지: 미지원 depDt 제거 후 최소 파라미터 조합 순차 시도
   const candidates: Array<{ label: string; buildUrl: (key: string) => string }> = [
     {
-      label: 'V4',
-      buildUrl: (k) =>
-        `${base}/get-ferry-route-info-v4?serviceKey=${k}&type=json&numOfRows=300&pageNo=1&depDt=${todayYmd}`,
+      label: 'D',
+      buildUrl: (k) => `${base}?serviceKey=${k}&dataType=JSON&numOfRows=300&pageNo=1`,
+    },
+    {
+      label: 'T',
+      buildUrl: (k) => `${base}?serviceKey=${k}&type=json&numOfRows=300&pageNo=1`,
+    },
+    {
+      label: 'X',
+      buildUrl: (k) => `${base}?serviceKey=${k}&numOfRows=300&pageNo=1`,
+    },
+    {
+      label: 'B',
+      buildUrl: (k) => `${base}?serviceKey=${k}`,
     },
   ];
 
@@ -895,8 +929,12 @@ async function loadKomsaFerries() {
         });
 
         if (filtered.length === 0) {
-          diag.push(`${candidate.label}:NO_JEJU_N${parsed.records.length}`);
-          continue;
+          const sampleKeys = Object.keys(parsed.records[0])
+            .slice(0, 4)
+            .map((k) => k.replace(/[^A-Za-z0-9_]/g, '').slice(0, 12))
+            .join('_');
+          diag.push(`${candidate.label}:NO_JEJU_N${parsed.records.length}_${sampleKeys}`);
+          break;
         }
 
         return filtered.slice(0, 10).map((it, idx) => {
@@ -1006,14 +1044,20 @@ async function loadKomsaFerries() {
       } catch (err) {
         const reason = sanitizeErrorReason(err);
         diag.push(reason.startsWith(`${candidate.label}:`) ? reason : `${candidate.label}:${reason}`);
-        if (isLikelyAuthError(err)) sawAuthError = true;
+        if (isLikelyAuthError(err)) {
+          sawAuthError = true;
+          break;
+        }
+        if (reason.includes('UPSTREAM_TIMEOUT') || reason.includes('NET_')) {
+          break;
+        }
       }
     }
 
     if (!sawAuthError) break;
   }
 
-  throw new Error(diag.slice(0, 3).join('|') || 'KOMSA_EMPTY');
+  throw new Error(diag.slice(0, 4).join('|') || 'KOMSA_EMPTY');
 }
 
 // ------------------------------------------------------------------
@@ -1041,6 +1085,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
+      rev: 'v4-ipv4',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),
