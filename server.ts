@@ -104,7 +104,7 @@ function sanitizeErrorReason(err: unknown): string {
   if (err.name === 'AbortError') return 'UPSTREAM_TIMEOUT';
   const msg = err.message || 'ERROR';
   // 키가 섞일 가능성을 원천 차단하기 위해 짧은 상태 코드/영문·숫자·밑줄·콜론·파이프만 허용
-  const cleaned = msg.replace(/[^A-Za-z0-9_:.\-|/\s]/g, '').trim().slice(0, 96);
+  const cleaned = msg.replace(/[^A-Za-z0-9_:.\-|/\s]/g, '').trim().slice(0, 220);
   return cleaned || 'UPSTREAM_ERROR';
 }
 
@@ -233,13 +233,13 @@ function extractPortalErrorCode(bodyText: string): string | null {
       const code = String(header.resultCode ?? parsed.resultCode ?? '');
       const msg = String(header.resultMsg ?? parsed.resultMsg ?? parsed.errMsg ?? '');
       if (code && code !== '00' && code !== '0') {
-        return `CODE_${code}${msg ? `_${msg.replace(/[^A-Za-z0-9_]/g, '').slice(0, 18)}` : ''}`;
+        return `CODE_${code}${msg ? `_${msg.replace(/[^A-Za-z0-9_:=()\-]/g, '').slice(0, 72)}` : ''}`;
       }
       const openErr = (parsed.OpenAPI_ServiceResponse as Record<string, unknown> | undefined)
         ?.cmmMsgHeader as Record<string, unknown> | undefined;
       if (openErr?.returnReasonCode && String(openErr.returnReasonCode) !== '00') {
         const rc = String(openErr.returnReasonCode);
-        const rm = String(openErr.returnAuthMsg ?? openErr.errMsg ?? '').replace(/[^A-Za-z0-9_]/g, '').slice(0, 18);
+        const rm = String(openErr.returnAuthMsg ?? openErr.errMsg ?? '').replace(/[^A-Za-z0-9_:=()\-]/g, '').slice(0, 72);
         return `PORTAL_${rc}${rm ? `_${rm}` : ''}`;
       }
     } catch {
@@ -251,13 +251,13 @@ function extractPortalErrorCode(bodyText: string): string | null {
   const errMsg = extractXmlValue(bodyText, 'errMsg');
   const returnAuthMsg = extractXmlValue(bodyText, 'returnAuthMsg');
   if (returnReasonCode && returnReasonCode !== '00') {
-    return `PORTAL_${returnReasonCode}_${(returnAuthMsg || errMsg || 'ERR').replace(/[^A-Za-z0-9_]/g, '').slice(0, 20)}`;
+    return `PORTAL_${returnReasonCode}_${(returnAuthMsg || errMsg || 'ERR').replace(/[^A-Za-z0-9_:=()\-]/g, '').slice(0, 72)}`;
   }
   if (resultCode && resultCode !== '00' && resultCode !== '0') {
     return `CODE_${resultCode}`;
   }
   if (errMsg) {
-    return `ERR_${errMsg.replace(/[^A-Za-z0-9_]/g, '').slice(0, 20)}`;
+    return `ERR_${errMsg.replace(/[^A-Za-z0-9_:=()\-]/g, '').slice(0, 72)}`;
   }
   return null;
 }
@@ -395,11 +395,21 @@ function pickField(record: GenericRecord, aliases: string[]): string {
 }
 
 function formatHhmm(raw: string): string {
-  const digits = raw.replace(/\D/g, '');
-  if (digits.length >= 4) {
+  const s = raw.trim();
+  if (!s) return '--:--';
+  // ISO / 공백 구분 일시 ("2027-01-02 19:35:00" 또는 "2027-01-02T19:35")
+  const colonMatch = s.match(/(?:T|\s|^)(\d{2}):(\d{2})/);
+  if (colonMatch) return `${colonMatch[1]}:${colonMatch[2]}`;
+  const digits = s.replace(/\D/g, '');
+  // YYYYMMDDHHmm / YYYYMMDDHHmmss (12~14자리)
+  if (digits.length >= 12) {
+    return `${digits.slice(8, 10)}:${digits.slice(10, 12)}`;
+  }
+  // HHmm / HHmmss (4~6자리)
+  if (digits.length >= 4 && digits.length <= 6) {
     return `${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
   }
-  return raw || '--:--';
+  return s || '--:--';
 }
 
 function normalizeRouteCategory(airportName: string): string {
@@ -561,6 +571,8 @@ function mapKacFlightRecord(
   const arrivedKor = arrivedRaw || (direction === 'arrival' ? '제주' : '국내선');
 
   const stdRaw = pickField(rec, [
+    'scheduledatetime',
+    'scheduleDateTime',
     'std',
     'sta',
     'schTime',
@@ -583,6 +595,8 @@ function mapKacFlightRecord(
   ]);
   const std = formatHhmm(stdRaw);
   const etdRaw = pickField(rec, [
+    'estimateddatetime',
+    'estimatedDateTime',
     'etd',
     'eta',
     'estTime',
@@ -708,16 +722,37 @@ async function loadKacFlights() {
       fetchWithParamFallback('DEP', depQueries),
       fetchWithParamFallback('ARR', arrQueries),
     ]);
-    const depRecords =
+    const isJejuFlight = (r: GenericRecord) => {
+      const dep = `${r.depAirport ?? ''} ${r.depAirportCode ?? ''} ${r.boardingKor ?? ''}`;
+      const arr = `${r.arrAirport ?? ''} ${r.arrAirportCode ?? ''} ${r.arrivedKor ?? ''}`;
+      return (
+        dep.includes('제주') ||
+        dep.toUpperCase().includes('CJU') ||
+        arr.includes('제주') ||
+        arr.toUpperCase().includes('CJU')
+      );
+    };
+
+    const depFiltered =
       depSettled.status === 'fulfilled'
-        ? depSettled.value.records.map((r, i) => mapKacFlightRecord(r, i, 'departure'))
+        ? depSettled.value.records.filter(isJejuFlight)
         : [];
-    const arrRecords =
+    const arrFiltered =
       arrSettled.status === 'fulfilled'
-        ? arrSettled.value.records.map((r, i) => mapKacFlightRecord(r, i, 'arrival'))
+        ? arrSettled.value.records.filter(isJejuFlight)
         : [];
-    const combined = [...depRecords, ...arrRecords];
-    if (combined.length > 0) return combined;
+    const depRecords = depFiltered.map((r, i) => mapKacFlightRecord(r, i, 'departure'));
+    const arrRecords = arrFiltered.map((r, i) => mapKacFlightRecord(r, i, 'arrival'));
+
+    // 중복 편(동일 방향·편명·예정시각) 제거
+    const seen = new Set<string>();
+    const combined = [...depRecords, ...arrRecords].filter((f) => {
+      const k = `${f.direction}:${f.flightNo}:${f.scheduledTime}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    if (combined.length > 0) return combined.slice(0, 80);
     if (depSettled.status === 'rejected') {
       const depReason = sanitizeErrorReason(depSettled.reason);
       diag.push(depReason);
@@ -945,23 +980,37 @@ async function loadKmaWeather() {
 // ------------------------------------------------------------------
 async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
+  const { toTmFc: todayYmd } = getKmaAdvisoryDates();
   const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4/get-ferry-route-info-v4';
-  const PROBE_TIMEOUT_MS = 8000;
+  const PROBE_TIMEOUT_MS = 5000;
   const diag: string[] = [];
 
-  // CODE_132_NOT_MANAGE_PARAM 방지: 미지원 depDt 제거 후 최소 파라미터 조합 순차 시도
+  // CODE_130_REQUIRE_PARAM_NOT_... 대응: 주요 필수 날짜/페이징 파라미터 후보를 순차 점검 (오류당 ~0.3초)
+  const dateParamNames = [
+    'date',
+    'ymd',
+    'oprtDt',
+    'oprDt',
+    'reqDt',
+    'baseDt',
+    'searchDt',
+    'schdDt',
+    'sailDt',
+    'crtrYmd',
+    'bgngDt',
+    'stdDt',
+    'oprtYmd',
+    'schDt',
+  ];
   const candidates: Array<{ label: string; buildUrl: (key: string) => string }> = [
+    ...dateParamNames.map((p) => ({
+      label: p,
+      buildUrl: (k: string) =>
+        `${base}?serviceKey=${k}&numOfRows=300&pageNo=1&${p}=${todayYmd}`,
+    })),
     {
-      label: 'D',
-      buildUrl: (k) => `${base}?serviceKey=${k}&dataType=JSON&numOfRows=300&pageNo=1`,
-    },
-    {
-      label: 'T',
-      buildUrl: (k) => `${base}?serviceKey=${k}&type=json&numOfRows=300&pageNo=1`,
-    },
-    {
-      label: 'X',
-      buildUrl: (k) => `${base}?serviceKey=${k}&numOfRows=300&pageNo=1`,
+      label: 'PP',
+      buildUrl: (k) => `${base}?serviceKey=${k}&page=1&perPage=300`,
     },
     {
       label: 'B',
@@ -1138,7 +1187,7 @@ async function loadKomsaFerries() {
     if (!sawAuthError) break;
   }
 
-  throw new Error(diag.slice(0, 4).join('|') || 'KOMSA_EMPTY');
+  throw new Error(diag.slice(-2).join('|') || 'KOMSA_EMPTY');
 }
 
 // ------------------------------------------------------------------
@@ -1166,7 +1215,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      rev: 'v4-ipv4-2',
+      rev: 'v4-kac-done',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),
