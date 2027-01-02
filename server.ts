@@ -1,8 +1,14 @@
 import 'dotenv/config';
+import dns from 'dns';
 import express, { type Request, type Response } from 'express';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import path from 'path';
 import { fileURLToPath } from 'url';
+
+// 공공데이터포털(apis.data.go.kr) IPv6 지연/타임아웃 방지: IPv4 우선 사용
+dns.setDefaultResultOrder('ipv4first');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -118,49 +124,78 @@ function isLikelyAuthError(err: unknown): boolean {
   );
 }
 
-/** 타임아웃 포함 외부 공공 API 호출 (허용된 공식 공공 호스트만 사용) */
+/**
+ * 타임아웃·IPv4 강제(family: 4, Connection: close) 외부 공공 API 호출
+ * Node 22 undici(fetch)의 IPv6/keep-alive 지연으로 apis.data.go.kr 타임아웃이 발생하는 문제를 방지합니다.
+ */
 async function fetchExternalText(
-  url: string,
+  rawUrl: string,
   accept: string,
   timeoutMs: number = FETCH_TIMEOUT_MS
 ): Promise<string> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        Accept: accept,
-        'User-Agent': 'JejuFlightCheck/1.0',
-      },
-    });
-    if (!res.ok) {
-      let bodyHint = '';
-      try {
-        const errBody = await res.text();
-        const portalErr = extractPortalErrorCode(errBody);
-        if (portalErr) bodyHint = `_${portalErr}`;
-      } catch {
-        // ignore body read error
-      }
-      throw new Error(`HTTP_${res.status}${bodyHint}`);
-    }
-    return await res.text();
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      throw err;
-    }
-    if (err instanceof Error && /^HTTP_\d+/.test(err.message)) {
-      throw err;
-    }
-    const causeCode =
-      err instanceof Error && typeof (err as { cause?: { code?: string } }).cause?.code === 'string'
-        ? (err as { cause?: { code?: string } }).cause!.code!
-        : 'FETCH_FAILED';
-    throw new Error(`NET_${causeCode}`);
-  } finally {
-    clearTimeout(timer);
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('INVALID_PROTOCOL');
   }
+  const client = parsed.protocol === 'https:' ? https : http;
+
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
+
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        family: 4,
+        agent: false,
+        headers: {
+          Accept: accept,
+          'Accept-Encoding': 'identity',
+          Connection: 'close',
+          'User-Agent': 'curl/8.5.0',
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('error', (err: NodeJS.ErrnoException) => {
+          finish(() => reject(new Error(`NET_${err.code || 'STREAM_ERR'}`)));
+        });
+        res.on('end', () => {
+          const body = Buffer.concat(chunks).toString('utf8');
+          const status = res.statusCode ?? 0;
+          if (status < 200 || status >= 300) {
+            const portalErr = extractPortalErrorCode(body);
+            finish(() =>
+              reject(new Error(`HTTP_${status}${portalErr ? `_${portalErr}` : ''}`))
+            );
+            return;
+          }
+          finish(() => resolve(body));
+        });
+      }
+    );
+
+    const timer = setTimeout(() => {
+      const abortErr = new Error('UPSTREAM_TIMEOUT');
+      abortErr.name = 'AbortError';
+      req.destroy();
+      finish(() => reject(abortErr));
+    }, timeoutMs);
+
+    req.on('close', () => clearTimeout(timer));
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      finish(() => reject(new Error(`NET_${err.code || 'FETCH_FAILED'}`)));
+    });
+
+    req.end();
+  });
 }
 
 /** XML 태그 텍스트 안전 추출 */
@@ -533,7 +568,7 @@ async function loadKacFlights() {
   const keyVariants = buildServiceKeyVariants(KAC_FLIGHT_API_KEY);
   const { toTmFc: todayYmd } = getKmaAdvisoryDates();
   const base = 'https://apis.data.go.kr/B551178/flight-status';
-  const PROBE_TIMEOUT_MS = 4500;
+  const PROBE_TIMEOUT_MS = 7500;
   const diag: string[] = [];
 
   const fetchList = async (label: string, url: string) => {
@@ -580,8 +615,12 @@ async function loadKacFlights() {
     const combined = [...depRecords, ...arrRecords];
     if (combined.length > 0) return combined;
     if (depSettled.status === 'rejected') {
-      diag.push(sanitizeErrorReason(depSettled.reason));
+      const depReason = sanitizeErrorReason(depSettled.reason);
+      diag.push(depReason);
       if (isLikelyAuthError(depSettled.reason)) sawAuthError = true;
+      if (depReason.includes('UPSTREAM_TIMEOUT') && arrSettled.status === 'rejected') {
+        break;
+      }
     } else if (arrSettled.status === 'rejected') {
       diag.push(sanitizeErrorReason(arrSettled.reason));
       if (isLikelyAuthError(arrSettled.reason)) sawAuthError = true;
@@ -604,25 +643,6 @@ async function loadKacFlights() {
         return source.slice(0, 80).map((r, i) => mapKacFlightRecord(r, i));
       }
       diag.push(`INF:${infoRes.shapeHint}`);
-    } catch (err) {
-      diag.push(sanitizeErrorReason(err));
-      if (isLikelyAuthError(err)) sawAuthError = true;
-    }
-
-    // 3) 면세점용 실시간 조회(/taxfree) 폴백
-    try {
-      const tfRes = await fetchList(
-        'TF',
-        `${base}/taxfree?serviceKey=${key}&schDate=${todayYmd}&schAirportCode=CJU&numOfRows=60&pageNo=1&_type=json`
-      );
-      const jejuRecords = tfRes.records.filter((r) => {
-        const joined = Object.values(r).join(' ');
-        return joined.includes('제주') || joined.toUpperCase().includes('CJU');
-      });
-      if (jejuRecords.length > 0) {
-        return jejuRecords.slice(0, 80).map((r, i) => mapKacFlightRecord(r, i));
-      }
-      diag.push(`TF:${tfRes.shapeHint}`);
     } catch (err) {
       diag.push(sanitizeErrorReason(err));
       if (isLikelyAuthError(err)) sawAuthError = true;
@@ -690,8 +710,13 @@ async function fetchKmaGrid(nx: number, ny: number) {
         };
       } catch (err) {
         lastError = err;
+        // 네트워크/타임아웃 오류는 시각(offset)을 바꿔 재시도하지 않고 즉시 반환
+        if (err instanceof Error && (err.name === 'AbortError' || err.message.startsWith('NET_'))) {
+          throw err;
+        }
       }
     }
+    if (!isLikelyAuthError(lastError)) break;
   }
 
   throw lastError;
@@ -731,21 +756,19 @@ async function fetchKmaAdvisories() {
 }
 
 async function loadKmaWeather() {
-  const uniqueGrids = new Map<string, ReturnType<typeof fetchKmaGrid>>();
-  const getGrid = (nx: number, ny: number) => {
-    const k = `${nx},${ny}`;
-    let p = uniqueGrids.get(k);
-    if (!p) {
-      p = fetchKmaGrid(nx, ny);
-      uniqueGrids.set(k, p);
+  // 공공데이터포털 동시 요청 제한 방지를 위해 고유 격자별로 순차 조회
+  const uniqueCache = new Map<string, Awaited<ReturnType<typeof fetchKmaGrid>>>();
+  const gridResults: Array<Awaited<ReturnType<typeof fetchKmaGrid>>> = [];
+  for (const g of JEJU_GRIDS) {
+    const k = `${g.nx},${g.ny}`;
+    let obs = uniqueCache.get(k);
+    if (!obs) {
+      obs = await fetchKmaGrid(g.nx, g.ny);
+      uniqueCache.set(k, obs);
     }
-    return p;
-  };
-
-  const [gridResults, advisories] = await Promise.all([
-    Promise.all(JEJU_GRIDS.map((g) => getGrid(g.nx, g.ny))),
-    fetchKmaAdvisories().catch(() => []),
-  ]);
+    gridResults.push(obs);
+  }
+  const advisories = await fetchKmaAdvisories().catch(() => []);
 
   const regions = JEJU_GRIDS.map((g, idx) => {
     const obs = gridResults[idx];
@@ -819,23 +842,15 @@ async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
   const { toTmFc: todayYmd } = getKmaAdvisoryDates();
   const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4';
-  const PROBE_TIMEOUT_MS = 4500;
+  const PROBE_TIMEOUT_MS = 8000;
   const diag: string[] = [];
 
+  // 확인된 실제 오퍼레이션 경로(/get-ferry-route-info-v4)만 단일 호출
   const candidates: Array<{ label: string; buildUrl: (key: string) => string }> = [
     {
       label: 'V4',
       buildUrl: (k) =>
         `${base}/get-ferry-route-info-v4?serviceKey=${k}&type=json&numOfRows=300&pageNo=1&depDt=${todayYmd}`,
-    },
-    {
-      label: 'CAM',
-      buildUrl: (k) =>
-        `${base}/getFerryRouteInfo?serviceKey=${k}&type=json&numOfRows=300&pageNo=1`,
-    },
-    {
-      label: 'ROOT',
-      buildUrl: (k) => `${base}?serviceKey=${k}&type=json&numOfRows=300&pageNo=1`,
     },
   ];
 
