@@ -409,6 +409,10 @@ function formatHhmm(raw: string): string {
   if (digits.length >= 4 && digits.length <= 6) {
     return `${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
   }
+  // Hmm (3자리, 예: "830" -> "08:30")
+  if (digits.length === 3) {
+    return `0${digits[0]}:${digits.slice(1, 3)}`;
+  }
   return s || '--:--';
 }
 
@@ -978,104 +982,22 @@ async function loadKmaWeather() {
 // ------------------------------------------------------------------
 // 3. 한국해양교통안전공단(KOMSA) 여객선 운항상태 정보 (B554035/ferry-route-info-v4)
 // ------------------------------------------------------------------
+let lastFerrySchemaKeys: string[] | null = null;
+
 async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
   const todayYmd = getKmaAdvisoryDates().toTmFc;
-  const todayIso = `${todayYmd.slice(0, 4)}-${todayYmd.slice(4, 6)}-${todayYmd.slice(6, 8)}`;
   const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4/get-ferry-route-info-v4';
-  const PROBE_TIMEOUT_MS = 5000;
+  const PROBE_TIMEOUT_MS = 8000;
   const diag: string[] = [];
   const accepted: string[] = [];
 
-  const jejuRouteEnc = encodeURIComponent('제주');
-  const udoRouteEnc = encodeURIComponent('성산-우도');
+  // 공식 명세 요청변수 사용 (개발계정 일일 트래픽 100건 보호를 위해 단일 호출)
   const candidates: Array<{ label: string; buildUrl: (key: string) => string }> = [
-    // 공식 명세 후보: pageNo/numOfRows/dataType/lcnsSeawyNm
     {
-      label: 'N10D',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=10&dataType=JSON`,
-    },
-    {
-      label: 'N10X',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=10&dataType=XML`,
-    },
-    {
-      label: 'LCNS_JJ',
+      label: 'V4',
       buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&dataType=JSON&lcnsSeawyNm=${jejuRouteEnc}`,
-    },
-    {
-      label: 'LCNS_UD',
-      buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&dataType=JSON&lcnsSeawyNm=${udoRouteEnc}`,
-    },
-    {
-      label: 'NVG_JJ',
-      buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&dataType=JSON&nvgSeawyNm=${jejuRouteEnc}`,
-    },
-    {
-      label: 'PORT_JJ',
-      buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&dataType=JSON&portNm=${jejuRouteEnc}`,
-    },
-    {
-      label: 'RES_J',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=10&resultType=json`,
-    },
-    {
-      label: 'RET_J',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=10&returnType=json`,
-    },
-    {
-      label: 'S_YMD',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&oprtDate=${todayYmd}`,
-    },
-    {
-      label: 'S_ISO',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&date=${todayIso}`,
-    },
-    {
-      label: 'SRCH_DT',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&srchDt=${todayYmd}`,
-    },
-    {
-      label: 'INQ_DT',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&inqDt=${todayYmd}`,
-    },
-    {
-      label: 'ST_DT',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&stDt=${todayYmd}`,
-    },
-    {
-      label: 'VSSL_NM',
-      buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&vsslNm=${encodeURIComponent('퀸제누비아')}`,
-    },
-    {
-      label: 'LCNS_CD',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&lcnsSeawyCd=1`,
-    },
-    {
-      label: 'NVG_CD',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&nvgSeawyCd=1`,
-    },
-    {
-      label: 'PORT_CD',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&portCd=CJU`,
-    },
-    {
-      label: 'SHIP_NM',
-      buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&shipNm=${encodeURIComponent('퀸제누비아')}`,
-    },
-    {
-      label: 'OPRT_DT_ISO',
-      buildUrl: (k) => `${base}?serviceKey=${k}&pageNo=1&numOfRows=50&oprtDt=${todayIso}`,
-    },
-    {
-      label: 'CAPK',
-      buildUrl: (k) => `${base}?ServiceKey=${k}&pageNo=1&numOfRows=10&dataType=JSON`,
+        `${base}?serviceKey=${k}&pageNo=1&numOfRows=300&dataType=JSON&rlvtYmd=${todayYmd}`,
     },
   ];
 
@@ -1128,7 +1050,7 @@ async function loadKomsaFerries() {
           break;
         }
 
-        return filtered.slice(0, 10).map((it, idx) => {
+        const mappedFerries = filtered.slice(0, 12).map((it, idx) => {
           const statusRaw = pickField(it, [
             'oprtStatus',
             'opStatus',
@@ -1137,6 +1059,10 @@ async function loadKomsaFerries() {
             'oprtSts',
             'oprt_sts',
             'oprt_stts',
+            'oprt_stts_nm',
+            'stts_nm',
+            'stts',
+            'sail_stts',
             'ctrlYn',
             'ctrl_yn',
             'ctlYn',
@@ -1164,6 +1090,10 @@ async function loadKomsaFerries() {
           const depPort = pickField(it, [
             'depPort',
             'depNm',
+            'dep_port_nm',
+            'dpt_port_nm',
+            'dprtr_nm',
+            'dptr_nm',
             'strtPortNm',
             'dptPortNm',
             'startPortNm',
@@ -1176,6 +1106,9 @@ async function loadKomsaFerries() {
           const arrPort = pickField(it, [
             'arrPort',
             'arrNm',
+            'arr_port_nm',
+            'arvl_port_nm',
+            'dstn_nm',
             'endPortNm',
             'dstPortNm',
             'arrHarborNm',
@@ -1184,13 +1117,24 @@ async function loadKomsaFerries() {
             '도착항',
             '기항지명',
           ]);
-          const shipName = pickField(it, ['shipNm', 'ship_nm', 'ferryNm', 'ferry_nm', 'vsslNm', '여객선명']);
+          const shipName = pickField(it, [
+            'psnshp_nm',
+            'psnshpNm',
+            'shipNm',
+            'ship_nm',
+            'ferryNm',
+            'ferry_nm',
+            'vsslNm',
+            '여객선명',
+          ]);
           const routeName =
             pickField(it, [
               'nvg_seawy_nm',
               'lcns_seawy_nm',
               'nvgSeawyNm',
               'lcnsSeawyNm',
+              'oprt_route_nm',
+              'lcns_route_nm',
               'oprtRouteNm',
               'lcnsRouteNm',
               'routeNm',
@@ -1202,6 +1146,8 @@ async function loadKomsaFerries() {
             (depPort && arrPort ? `${depPort} ↔ ${arrPort}` : shipName || `제주 항로 ${idx + 1}`);
 
           const firstTm = pickField(it, [
+            'sail_tm',
+            'sailTm',
             'firstTm',
             'depTm',
             'dep_tm',
@@ -1215,6 +1161,7 @@ async function loadKomsaFerries() {
             'arrTm',
             'arr_tm',
             'arrTime',
+            'arvl_tm',
             '여객선도착시각',
           ]);
           const reason = pickField(it, [
@@ -1244,6 +1191,16 @@ async function loadKomsaFerries() {
             officialUrl: 'https://mtis.komsa.or.kr/',
           };
         });
+
+        if (mappedFerries[0]?.status === '확인필요' || mappedFerries[0]?.routeName.startsWith('제주 항로')) {
+          lastFerrySchemaKeys = Object.keys(filtered[0])
+            .map((k) => k.replace(/[^A-Za-z0-9_]/g, '').slice(0, 24))
+            .filter(Boolean)
+            .slice(0, 24);
+        } else {
+          lastFerrySchemaKeys = null;
+        }
+        return mappedFerries;
       } catch (err) {
         const reason = sanitizeErrorReason(err);
         const tagged = reason.startsWith(`${candidate.label}:`) ? reason : `${candidate.label}:${reason}`;
@@ -1293,7 +1250,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      rev: 'v4-ferry-probe',
+      rev: 'v5-all-live',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),
@@ -1377,12 +1334,14 @@ async function startServer() {
     }
     try {
       const items = await loadKomsaFerries();
-      const saved = setCached('ferries', items, 120_000);
+      // 개발계정 일일 트래픽(100건) 보호: 15분 캐시 (운영계정 전환 후 2~5분으로 단축 가능)
+      const saved = setCached('ferries', items, 900_000);
       res.json({
         items: saved.data,
         cacheStatus: 'MISS',
         updatedAtKst: saved.updatedAtKst,
         warning: null,
+        ...(lastFerrySchemaKeys ? { schemaKeys: lastFerrySchemaKeys } : {}),
       });
     } catch (err) {
       const reason = sanitizeErrorReason(err);
