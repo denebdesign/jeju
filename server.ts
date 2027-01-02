@@ -211,34 +211,57 @@ function windDegToKorean(deg: number): string {
   return dirs[idx] ?? '북풍';
 }
 
+function getKstParts(date: Date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? '0');
+  const h = get('hour');
+  return {
+    year: get('year'),
+    month: get('month'),
+    day: get('day'),
+    hour: h === 24 ? 0 : h,
+    minute: get('minute'),
+  };
+}
+
 function getKmaBaseDateTime(hoursAgoOffset = 0, date: Date = new Date()): {
   baseDate: string;
   baseTime: string;
 } {
-  const kst = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Seoul' }));
+  const p = getKstParts(date);
+  const baseUtc = new Date(Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute));
   // 초단기실황은 매 정시 생성 후 약 40~45분 뒤 안정 제공
-  if (kst.getMinutes() < 45) {
-    kst.setHours(kst.getHours() - 1);
+  if (p.minute < 45) {
+    baseUtc.setUTCHours(baseUtc.getUTCHours() - 1);
   }
   if (hoursAgoOffset > 0) {
-    kst.setHours(kst.getHours() - hoursAgoOffset);
+    baseUtc.setUTCHours(baseUtc.getUTCHours() - hoursAgoOffset);
   }
-  const yyyy = kst.getFullYear();
-  const mm = String(kst.getMonth() + 1).padStart(2, '0');
-  const dd = String(kst.getDate()).padStart(2, '0');
-  const hh = String(kst.getHours()).padStart(2, '0');
+  const yyyy = baseUtc.getUTCFullYear();
+  const mm = String(baseUtc.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(baseUtc.getUTCDate()).padStart(2, '0');
+  const hh = String(baseUtc.getUTCHours()).padStart(2, '0');
   return { baseDate: `${yyyy}${mm}${dd}`, baseTime: `${hh}00` };
 }
 
 function getKmaAdvisoryDates(date: Date = new Date()): { fromTmFc: string; toTmFc: string } {
-  const to = new Date(date.toLocaleString('en-US', { timeZone: 'Asia/Seoul' }));
-  const from = new Date(to);
-  from.setDate(from.getDate() - 1);
+  const p = getKstParts(date);
+  const toUtc = new Date(Date.UTC(p.year, p.month - 1, p.day));
+  const fromUtc = new Date(toUtc);
+  fromUtc.setUTCDate(fromUtc.getUTCDate() - 1);
   const fmt = (d: Date) =>
-    `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(
-      d.getDate()
+    `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(
+      d.getUTCDate()
     ).padStart(2, '0')}`;
-  return { fromTmFc: fmt(from), toTmFc: fmt(to) };
+  return { fromTmFc: fmt(fromUtc), toTmFc: fmt(toUtc) };
 }
 
 // ------------------------------------------------------------------
@@ -496,100 +519,132 @@ async function loadKmaWeather() {
 // ------------------------------------------------------------------
 async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
+  const { toTmFc: todayYmd } = getKmaAdvisoryDates();
+  const endpoints = [
+    (k: string) =>
+      `https://apis.data.go.kr/1192000/selectOperationInfoList/getOperationInfoList?serviceKey=${k}&type=json&numOfRows=50&pageNo=1`,
+    (k: string) =>
+      `https://apis.data.go.kr/B554035/oprt-schd-info-v2/getOprtSchdInfo?serviceKey=${k}&type=json&numOfRows=50&pageNo=1&depDt=${todayYmd}`,
+  ];
   let lastError: unknown = new Error('KOMSA_FAILED');
 
-  for (const key of keyVariants) {
-    try {
-      const url =
-        `https://apis.data.go.kr/1192000/selectOperationInfoList/getOperationInfoList` +
-        `?serviceKey=${key}&type=json&numOfRows=50&pageNo=1`;
-      const text = await fetchExternalText(url, 'application/json, application/xml, text/xml');
+  for (const buildUrl of endpoints) {
+    for (const key of keyVariants) {
+      try {
+        const url = buildUrl(key);
+        const text = await fetchExternalText(url, 'application/json, application/xml, text/xml');
 
-      const isJson = text.trim().startsWith('{') || text.trim().startsWith('[');
-      let rawItems: Array<Record<string, string>> = [];
+        const isJson = text.trim().startsWith('{') || text.trim().startsWith('[');
+        let rawItems: Array<Record<string, string>> = [];
 
-      if (isJson) {
-        const parsed = JSON.parse(text) as {
-          response?: {
-            header?: { resultCode?: string };
-            body?: { items?: { item?: Array<Record<string, string>> } };
+        if (isJson) {
+          const parsed = JSON.parse(text) as {
+            response?: {
+              header?: { resultCode?: string };
+              body?: { items?: { item?: Array<Record<string, string>> } | Array<Record<string, string>> };
+            };
+            items?: Array<Record<string, string>>;
           };
-          items?: Array<Record<string, string>>;
-        };
-        const code = parsed.response?.header?.resultCode;
-        if (code && code !== '00') {
-          throw new Error(`KOMSA_CODE_${code}`);
+          const code = parsed.response?.header?.resultCode;
+          if (code && code !== '00') {
+            throw new Error(`KOMSA_CODE_${code}`);
+          }
+          const bodyItems = parsed.response?.body?.items;
+          if (Array.isArray(bodyItems)) {
+            rawItems = bodyItems;
+          } else {
+            rawItems = bodyItems?.item ?? parsed.items ?? [];
+          }
+        } else {
+          const portalErr = extractPortalErrorCode(text);
+          if (portalErr) {
+            throw new Error(`KOMSA_${portalErr}`);
+          }
+          const blocks = extractXmlBlocks(text, 'item');
+          rawItems = blocks.map((b) => ({
+            routeNm:
+              extractXmlValue(b, 'routeNm') ||
+              extractXmlValue(b, 'wlnm') ||
+              extractXmlValue(b, 'oprtRouteNm') ||
+              extractXmlValue(b, 'licRouteNm'),
+            depPort:
+              extractXmlValue(b, 'depPort') ||
+              extractXmlValue(b, 'strtPortNm') ||
+              extractXmlValue(b, 'depNm'),
+            arrPort:
+              extractXmlValue(b, 'arrPort') ||
+              extractXmlValue(b, 'endPortNm') ||
+              extractXmlValue(b, 'arrNm'),
+            opStatus:
+              extractXmlValue(b, 'opStatus') ||
+              extractXmlValue(b, 'operStatus') ||
+              extractXmlValue(b, 'ctrlYn') ||
+              extractXmlValue(b, 'rmk'),
+            firstTm: extractXmlValue(b, 'firstTm') || extractXmlValue(b, 'depTime'),
+            lastTm: extractXmlValue(b, 'lastTm') || extractXmlValue(b, 'arrTime'),
+            reason:
+              extractXmlValue(b, 'ctrlReason') ||
+              extractXmlValue(b, 'ctrlRsn') ||
+              extractXmlValue(b, 'reason'),
+          }));
         }
-        rawItems = parsed.response?.body?.items?.item ?? parsed.items ?? [];
-      } else {
-        const portalErr = extractPortalErrorCode(text);
-        if (portalErr) {
-          throw new Error(`KOMSA_${portalErr}`);
+
+        const jejuKeywords = [
+          '제주',
+          '우도',
+          '성산',
+          '종달',
+          '마라도',
+          '가파도',
+          '모슬포',
+          '송악산',
+          '추자',
+        ];
+        const filtered = rawItems.filter((it) => {
+          const joined = Object.values(it).join(' ');
+          return jejuKeywords.some((kw) => joined.includes(kw));
+        });
+
+        if (filtered.length === 0) {
+          throw new Error('KOMSA_EMPTY_JEJU_ROUTES');
         }
-        const blocks = extractXmlBlocks(text, 'item');
-        rawItems = blocks.map((b) => ({
-          routeNm: extractXmlValue(b, 'routeNm') || extractXmlValue(b, 'wlnm'),
-          depPort: extractXmlValue(b, 'depPort') || extractXmlValue(b, 'strtPortNm'),
-          arrPort: extractXmlValue(b, 'arrPort') || extractXmlValue(b, 'endPortNm'),
-          opStatus:
-            extractXmlValue(b, 'opStatus') ||
-            extractXmlValue(b, 'operStatus') ||
-            extractXmlValue(b, 'rmk'),
-          firstTm: extractXmlValue(b, 'firstTm') || extractXmlValue(b, 'depTime'),
-          lastTm: extractXmlValue(b, 'lastTm') || extractXmlValue(b, 'arrTime'),
-          reason: extractXmlValue(b, 'ctrlReason') || extractXmlValue(b, 'reason'),
-        }));
+
+        return filtered.slice(0, 8).map((it, idx) => {
+          const statusRaw = String(it.opStatus ?? it.operStatus ?? it.ctrlYn ?? it.rmk ?? '');
+          let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
+          if (statusRaw.includes('통제') && statusRaw.includes('부분')) status = '부분통제';
+          else if (statusRaw.includes('결항') || statusRaw.includes('통제') || statusRaw === 'Y')
+            status = '전면통제';
+          else if (statusRaw.includes('종료') || statusRaw.includes('마감')) status = '운항종료';
+          else if (statusRaw.includes('정상') || statusRaw === 'N') status = '정상운항';
+
+          const routeName =
+            it.routeNm ||
+            it.oprtRouteNm ||
+            it.licRouteNm ||
+            (it.depPort && it.arrPort ? `${it.depPort} ↔ ${it.arrPort}` : `제주 항로 ${idx + 1}`);
+
+          return {
+            id: `komsa-${idx}`,
+            routeName,
+            ports:
+              it.depPort && it.arrPort
+                ? `${it.depPort} · ${it.arrPort}`
+                : it.depNm || '제주 연안여객터미널',
+            status,
+            firstBoat: formatHhmm(String(it.firstTm ?? it.depTime ?? '08:00')),
+            lastBoat: formatHhmm(String(it.lastTm ?? it.arrTime ?? '17:00')),
+            reason: it.reason || it.ctrlRsn || undefined,
+            notice:
+              status === '운항종료'
+                ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
+                : '바다 날씨는 수시로 바뀌니 출발 전 선사 공지도 꼭 확인하세요.',
+            officialUrl: 'https://mtis.komsa.or.kr/',
+          };
+        });
+      } catch (err) {
+        lastError = err;
       }
-
-      const jejuKeywords = [
-        '제주',
-        '우도',
-        '성산',
-        '종달',
-        '마라도',
-        '가파도',
-        '모슬포',
-        '송악산',
-        '추자',
-      ];
-      const filtered = rawItems.filter((it) => {
-        const joined = Object.values(it).join(' ');
-        return jejuKeywords.some((kw) => joined.includes(kw));
-      });
-
-      if (filtered.length === 0) {
-        throw new Error('KOMSA_EMPTY_JEJU_ROUTES');
-      }
-
-      return filtered.slice(0, 8).map((it, idx) => {
-        const statusRaw = String(it.opStatus ?? it.operStatus ?? it.rmk ?? '');
-        let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
-        if (statusRaw.includes('통제') && statusRaw.includes('부분')) status = '부분통제';
-        else if (statusRaw.includes('결항') || statusRaw.includes('통제')) status = '전면통제';
-        else if (statusRaw.includes('종료') || statusRaw.includes('마감')) status = '운항종료';
-        else if (statusRaw.includes('정상')) status = '정상운항';
-
-        const routeName =
-          it.routeNm ||
-          (it.depPort && it.arrPort ? `${it.depPort} ↔ ${it.arrPort}` : `제주 항로 ${idx + 1}`);
-
-        return {
-          id: `komsa-${idx}`,
-          routeName,
-          ports: it.depPort && it.arrPort ? `${it.depPort} · ${it.arrPort}` : '제주 연안여객터미널',
-          status,
-          firstBoat: formatHhmm(String(it.firstTm ?? '08:00')),
-          lastBoat: formatHhmm(String(it.lastTm ?? '17:00')),
-          reason: it.reason || undefined,
-          notice:
-            status === '운항종료'
-              ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
-              : '바다 날씨는 수시로 바뀌니 출발 전 선사 공지도 꼭 확인하세요.',
-          officialUrl: 'https://mtis.komsa.or.kr/',
-        };
-      });
-    } catch (err) {
-      lastError = err;
     }
   }
 

@@ -117,9 +117,17 @@ export interface HeroSummaryMetrics {
   };
 }
 
+export type DataSourceState = 'live' | 'stale' | 'mock';
+
 export interface JejuLiveSnapshot {
   scenario: ScenarioMode;
-  dataSource: 'mock' | 'live';
+  dataSource: 'live' | 'mock';
+  sourceBreakdown: {
+    flights: DataSourceState;
+    ferries: DataSourceState;
+    weather: DataSourceState;
+  };
+  sourceWarnings?: Partial<Record<'flights' | 'ferries' | 'weather', string>>;
   updatedAtKst: string;
   banner: HeroWeatherBanner;
   summary: HeroSummaryMetrics;

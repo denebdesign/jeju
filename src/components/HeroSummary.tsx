@@ -63,10 +63,28 @@ export function HeroSummary({
           <h1 className="text-balance text-[19px] font-bold tracking-tight text-slate-900 sm:text-2xl">
             제주 하늘길·바닷길 3초 확인
           </h1>
-          <p className="truncate whitespace-nowrap text-xs text-slate-500 tabular-nums sm:text-[13px]">
-            기준 시각: {updatedAtKst} (KST)
-            <span className="mx-1.5" aria-hidden="true">·</span>
-            {snapshot.dataSource === 'live' ? '공공데이터 실연동' : '데모 시나리오'}
+          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500 tabular-nums sm:text-[13px]">
+            <span className="whitespace-nowrap">기준 시각: {updatedAtKst} (KST)</span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={
+                snapshot.dataSource === 'live'
+                  ? 'font-semibold text-[#047857]'
+                  : 'text-slate-500'
+              }
+            >
+              {(() => {
+                const { flights, ferries, weather } = snapshot.sourceBreakdown;
+                const liveCount = [flights, ferries, weather].filter((s) => s !== 'mock').length;
+                if (liveCount === 3) return '실시간 공공데이터';
+                if (liveCount === 0) return '데모 시나리오';
+                const liveNames: string[] = [];
+                if (flights !== 'mock') liveNames.push('항공');
+                if (ferries !== 'mock') liveNames.push('여객선');
+                if (weather !== 'mock') liveNames.push('기상');
+                return `부분 실연동 (${liveNames.join('·')})`;
+              })()}
+            </span>
           </p>
         </div>
 

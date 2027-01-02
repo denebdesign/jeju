@@ -126,6 +126,37 @@ export default function App() {
             <TabNav activeTab={activeTab} onTabChange={setActiveTab} />
 
             <main className="mx-auto w-full max-w-5xl px-4 pt-3 sm:px-6">
+              {(() => {
+                const activeKey =
+                  activeTab === 'flights'
+                    ? 'flights'
+                    : activeTab === 'ferries'
+                    ? 'ferries'
+                    : 'weather';
+                const tabState = snapshot.sourceBreakdown[activeKey];
+                const tabLabel =
+                  activeTab === 'flights'
+                    ? '항공편'
+                    : activeTab === 'ferries'
+                    ? '여객선'
+                    : '기상·특보';
+                if (tabState === 'live') return null;
+                if (tabState === 'stale') {
+                  return (
+                    <div className="mb-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3.5 py-2 text-xs font-medium text-[#B45309]">
+                      {tabLabel} API 응답이 잠시 지연되어 직전 실시간 정보를 보여드리고 있어요.
+                    </div>
+                  );
+                }
+                if (snapshot.dataSource === 'live') {
+                  return (
+                    <div className="mb-3 rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2 text-xs font-medium text-slate-600">
+                      현재 {tabLabel} API 응답을 받지 못해 임시 예시 데이터를 표시 중이에요.
+                    </div>
+                  );
+                }
+                return null;
+              })()}
               <div className="transition-opacity duration-150">
                 {activeTab === 'flights' && <FlightTab flights={snapshot.flights} />}
                 {activeTab === 'ferries' && <FerryTab ferries={snapshot.ferries} />}

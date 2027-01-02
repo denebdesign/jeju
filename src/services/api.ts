@@ -1,4 +1,5 @@
 import type {
+  DataSourceState,
   FerryRoute,
   FlightRecord,
   FlightRouteFilter,
@@ -339,67 +340,117 @@ function buildSummaryMetrics(
   };
 }
 
-async function fetchKacFlights(): Promise<RadarResponse<FlightRecord[]> | null> {
+// 직전 성공한 실시간 응답을 메모리에 보관해 일시적인 오류 시 데모로 깜빡이지 않도록 보호
+let lastLiveFlights: RadarResponse<FlightRecord[]> | null = null;
+let lastLiveFerries: RadarResponse<FerryRoute[]> | null = null;
+let lastLiveWeather: RadarResponse<{
+  summary?: WeatherWarningSummary | null;
+  regions?: RegionalWeather[];
+  advisories?: WeatherAdvisory[];
+}> | null = null;
+
+async function fetchKacFlights(): Promise<{
+  res: RadarResponse<FlightRecord[]> | null;
+  warning?: string;
+}> {
   try {
     const res = await fetchFromProxy<{ items?: FlightItem[] }>('/api/flights');
-    if (res.cacheStatus === 'UNCONFIGURED') return null;
+    if (res.cacheStatus === 'UNCONFIGURED') return { res: null, warning: '키 미설정' };
     const items = Array.isArray(res.payload?.items) ? res.payload.items : null;
-    if (!items || items.length === 0) return null;
-    return {
+    if (!items || items.length === 0) return { res: null, warning: '응답 비어있음' };
+    const wrapped: RadarResponse<FlightRecord[]> = {
       data: items.map(mapProxyFlight),
       updatedAtKst: res.updatedAtKst,
       source: res.cacheStatus === 'STALE' ? 'STALE_FALLBACK' : 'LIVE',
       warning: res.warning,
     };
+    lastLiveFlights = wrapped;
+    return { res: wrapped };
   } catch {
-    return null;
+    return {
+      res: lastLiveFlights
+        ? { ...lastLiveFlights, source: 'STALE_FALLBACK' }
+        : null,
+      warning: '항공 API 응답 지연',
+    };
   }
 }
 
-async function fetchKomsaFerries(): Promise<RadarResponse<FerryRoute[]> | null> {
+async function fetchKomsaFerries(): Promise<{
+  res: RadarResponse<FerryRoute[]> | null;
+  warning?: string;
+}> {
   try {
     const res = await fetchFromProxy<{ items?: FerryItem[] }>('/api/ferries');
-    if (res.cacheStatus === 'UNCONFIGURED') return null;
+    if (res.cacheStatus === 'UNCONFIGURED') return { res: null, warning: '키 미설정' };
     const items = Array.isArray(res.payload?.items) ? res.payload.items : null;
-    if (!items || items.length === 0) return null;
-    return {
+    if (!items || items.length === 0) return { res: null, warning: '응답 비어있음' };
+    const wrapped: RadarResponse<FerryRoute[]> = {
       data: items.map(mapProxyFerry),
       updatedAtKst: res.updatedAtKst,
       source: res.cacheStatus === 'STALE' ? 'STALE_FALLBACK' : 'LIVE',
       warning: res.warning,
     };
+    lastLiveFerries = wrapped;
+    return { res: wrapped };
   } catch {
-    return null;
+    return {
+      res: lastLiveFerries
+        ? { ...lastLiveFerries, source: 'STALE_FALLBACK' }
+        : null,
+      warning: '여객선 API 응답 지연',
+    };
   }
 }
 
-async function fetchKmaWeather(): Promise<RadarResponse<{
-  summary?: WeatherWarningSummary | null;
-  regions?: RegionalWeather[];
-  advisories?: WeatherAdvisory[];
-}> | null> {
+async function fetchKmaWeather(): Promise<{
+  res: RadarResponse<{
+    summary?: WeatherWarningSummary | null;
+    regions?: RegionalWeather[];
+    advisories?: WeatherAdvisory[];
+  }> | null;
+  warning?: string;
+}> {
   try {
     const res = await fetchFromProxy<{
       summary?: WeatherWarningSummary | null;
       regions?: RegionalWeather[];
       advisories?: WeatherAdvisory[];
     }>('/api/weather');
-    if (res.cacheStatus === 'UNCONFIGURED' || !res.payload?.regions?.length) return null;
-    return {
+    if (res.cacheStatus === 'UNCONFIGURED' || !res.payload?.regions?.length) {
+      return { res: null, warning: '키 미설정' };
+    }
+    const wrapped: RadarResponse<{
+      summary?: WeatherWarningSummary | null;
+      regions?: RegionalWeather[];
+      advisories?: WeatherAdvisory[];
+    }> = {
       data: res.payload,
       updatedAtKst: res.updatedAtKst,
       source: res.cacheStatus === 'STALE' ? 'STALE_FALLBACK' : 'LIVE',
       warning: res.warning,
     };
+    lastLiveWeather = wrapped;
+    return { res: wrapped };
   } catch {
-    return null;
+    return {
+      res: lastLiveWeather
+        ? { ...lastLiveWeather, source: 'STALE_FALLBACK' }
+        : null,
+      warning: '기상 API 응답 지연',
+    };
   }
+}
+
+function toSourceState(res: RadarResponse<unknown> | null): DataSourceState {
+  if (!res) return 'mock';
+  return res.source === 'LIVE' ? 'live' : 'stale';
 }
 
 /**
  * 대시보드 통합 조회 함수
  * - preferLive=true(기본): 동일 출처 /api/* 프록시에서 실데이터를 우선 조회합니다.
- * - API 키 미설정/타임아웃/장애 시 Mock 데이터로 안전 폴백합니다.
+ * - 일시적인 오류 시 직전 정상 실데이터(STALE)를 유지해 데모/실연동 깜빡임을 막습니다.
  * - 사용자가 시나리오 토글(맑음/강풍/태풍)을 직접 누른 경우(preferLive=false) 즉시 해당 데모 시나리오를 표시합니다.
  */
 export async function fetchJejuLiveStatus(
@@ -413,13 +464,20 @@ export async function fetchJejuLiveStatus(
     regions?: RegionalWeather[];
     advisories?: WeatherAdvisory[];
   }> | null = null;
+  const sourceWarnings: Partial<Record<'flights' | 'ferries' | 'weather', string>> = {};
 
   if (preferLive) {
-    [flightsRes, ferriesRes, weatherRes] = await Promise.all([
+    const [flightsOut, ferriesOut, weatherOut] = await Promise.all([
       fetchKacFlights(),
       fetchKomsaFerries(),
       fetchKmaWeather(),
     ]);
+    flightsRes = flightsOut.res;
+    ferriesRes = ferriesOut.res;
+    weatherRes = weatherOut.res;
+    if (flightsOut.warning) sourceWarnings.flights = flightsOut.warning;
+    if (ferriesOut.warning) sourceWarnings.ferries = ferriesOut.warning;
+    if (weatherOut.warning) sourceWarnings.weather = weatherOut.warning;
   }
 
   const raw = MOCK_SCENARIOS[scenario];
@@ -452,6 +510,12 @@ export async function fetchJejuLiveStatus(
   return {
     scenario,
     dataSource: isLiveResolved ? 'live' : 'mock',
+    sourceBreakdown: {
+      flights: toSourceState(flightsRes),
+      ferries: toSourceState(ferriesRes),
+      weather: toSourceState(weatherRes),
+    },
+    sourceWarnings: Object.keys(sourceWarnings).length > 0 ? sourceWarnings : undefined,
     updatedAtKst:
       flightsRes?.updatedAtKst ??
       ferriesRes?.updatedAtKst ??
