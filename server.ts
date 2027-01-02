@@ -232,7 +232,7 @@ function extractPortalErrorCode(bodyText: string): string | null {
       const header = (resp.header ?? {}) as Record<string, unknown>;
       const code = String(header.resultCode ?? parsed.resultCode ?? '');
       const msg = String(header.resultMsg ?? parsed.resultMsg ?? parsed.errMsg ?? '');
-      if (code && code !== '00' && code !== '0') {
+      if (code && code !== '00' && code !== '0' && code !== '200') {
         return `CODE_${code}${msg ? `_${msg.replace(/[^A-Za-z0-9_:=()\-]/g, '').slice(0, 72)}` : ''}`;
       }
       const openErr = (parsed.OpenAPI_ServiceResponse as Record<string, unknown> | undefined)
@@ -253,7 +253,7 @@ function extractPortalErrorCode(bodyText: string): string | null {
   if (returnReasonCode && returnReasonCode !== '00') {
     return `PORTAL_${returnReasonCode}_${(returnAuthMsg || errMsg || 'ERR').replace(/[^A-Za-z0-9_:=()\-]/g, '').slice(0, 72)}`;
   }
-  if (resultCode && resultCode !== '00' && resultCode !== '0') {
+  if (resultCode && resultCode !== '00' && resultCode !== '0' && resultCode !== '200') {
     return `CODE_${resultCode}`;
   }
   if (errMsg) {
@@ -409,9 +409,13 @@ function formatHhmm(raw: string): string {
   if (digits.length >= 4 && digits.length <= 6) {
     return `${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
   }
-  // Hmm (3자리, 예: "830" -> "08:30")
+  // Hmm (3자리, 예: "830" -> "08:30", "100" -> "01:00")
   if (digits.length === 3) {
     return `0${digits[0]}:${digits.slice(1, 3)}`;
+  }
+  // m / mm (1~2자리, 예: "30" -> "00:30")
+  if (digits.length === 1 || digits.length === 2) {
+    return `00:${digits.padStart(2, '0')}`;
   }
   return s || '--:--';
 }
@@ -988,16 +992,16 @@ async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
   const todayYmd = getKmaAdvisoryDates().toTmFc;
   const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4/get-ferry-route-info-v4';
-  const FERRY_TIMEOUT_MS = 25000;
+  const FERRY_TIMEOUT_MS = 20000;
   const diag: string[] = [];
   const accepted: string[] = [];
 
-  // 공식 명세 요청변수 사용 (개발계정 일일 트래픽 100건 보호를 위해 단일 호출)
+  // 공식 명세 요청변수 사용 (개발계정 일일 트래픽 100건 보호를 위해 단일 호출, numOfRows=300 타임아웃 방지)
   const candidates: Array<{ label: string; buildUrl: (key: string) => string }> = [
     {
       label: 'V4',
       buildUrl: (k) =>
-        `${base}?serviceKey=${k}&pageNo=1&numOfRows=300&dataType=JSON&rlvtYmd=${todayYmd}`,
+        `${base}?serviceKey=${k}&pageNo=1&numOfRows=100&dataType=JSON&rlvtYmd=${todayYmd}`,
     },
   ];
 
@@ -1050,147 +1054,163 @@ async function loadKomsaFerries() {
           break;
         }
 
-        const mappedFerries = filtered.slice(0, 12).map((it, idx) => {
-          const statusRaw = pickField(it, [
-            'oprtStatus',
-            'opStatus',
-            'operStatus',
-            'oprtStsNm',
-            'oprtSts',
-            'oprt_sts',
-            'oprt_stts',
-            'oprt_stts_nm',
-            'stts_nm',
-            'stts',
-            'sail_stts',
-            'ctrlYn',
-            'ctrl_yn',
-            'ctlYn',
-            'status',
-            'rmk',
-            '운항상태',
-            '통제여부',
-            '비고',
-          ]);
-          let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
-          if (statusRaw.includes('통제') && statusRaw.includes('부분')) status = '부분통제';
-          else if (
-            statusRaw.includes('결항') ||
-            statusRaw.includes('통제') ||
-            statusRaw.includes('비운항') ||
-            statusRaw === 'Y'
+        const classifyFerryStatus = (
+          raw: string
+        ): '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' => {
+          if (raw.includes('통제') && raw.includes('부분')) return '부분통제';
+          if (
+            raw.includes('결항') ||
+            raw.includes('통제') ||
+            raw.includes('비운항') ||
+            raw.includes('휴항') ||
+            raw.includes('중단') ||
+            raw === 'Y'
           ) {
-            status = '전면통제';
-          } else if (statusRaw.includes('종료') || statusRaw.includes('마감')) {
-            status = '운항종료';
-          } else if (statusRaw.includes('정상') || statusRaw.includes('운항') || statusRaw === 'N') {
-            status = '정상운항';
+            return '전면통제';
           }
+          if (
+            raw.includes('종료') ||
+            raw.includes('마감') ||
+            raw.includes('입항') ||
+            raw.includes('도착')
+          ) {
+            return '운항종료';
+          }
+          if (
+            raw.includes('출항') ||
+            raw.includes('운항') ||
+            raw.includes('정상') ||
+            raw.includes('접안') ||
+            raw.includes('대기') ||
+            raw === 'N'
+          ) {
+            return '정상운항';
+          }
+          return '확인필요';
+        };
 
-          const depPort = pickField(it, [
-            'depPort',
-            'depNm',
-            'dep_port_nm',
-            'dpt_port_nm',
-            'dprtr_nm',
-            'dptr_nm',
-            'strtPortNm',
-            'dptPortNm',
-            'startPortNm',
-            'depHarborNm',
-            'port_nm',
-            'portNm',
-            '출항지명',
-            '출발항',
-          ]);
-          const arrPort = pickField(it, [
-            'arrPort',
-            'arrNm',
-            'arr_port_nm',
-            'arvl_port_nm',
-            'dstn_nm',
-            'endPortNm',
-            'dstPortNm',
-            'arrHarborNm',
-            'portCallNm',
-            '도착지명',
-            '도착항',
-            '기항지명',
-          ]);
-          const shipName = pickField(it, [
-            'psnshp_nm',
-            'psnshpNm',
-            'shipNm',
-            'ship_nm',
-            'ferryNm',
-            'ferry_nm',
-            'vsslNm',
-            '여객선명',
-          ]);
-          const routeName =
-            pickField(it, [
-              'nvg_seawy_nm',
-              'lcns_seawy_nm',
-              'nvgSeawyNm',
-              'lcnsSeawyNm',
-              'oprt_route_nm',
-              'lcns_route_nm',
-              'oprtRouteNm',
-              'lcnsRouteNm',
-              'routeNm',
-              'wlnm',
-              '운항항로명',
-              '면허항로명',
-              '항로명',
-            ]) ||
-            (depPort && arrPort ? `${depPort} ↔ ${arrPort}` : shipName || `제주 항로 ${idx + 1}`);
+        const toMinutes = (hhmm: string): number => {
+          const m = hhmm.match(/^(\d{2}):(\d{2})$/);
+          return m ? Number(m[1]) * 60 + Number(m[2]) : Number.MAX_SAFE_INTEGER;
+        };
 
-          const firstTm = pickField(it, [
-            'sail_tm',
-            'sailTm',
-            'firstTm',
-            'depTm',
-            'dep_tm',
-            'depTime',
-            'dptTm',
-            '출항시각',
-            '여객선출발시각',
-          ]);
-          const lastTm = pickField(it, [
-            'lastTm',
-            'arrTm',
-            'arr_tm',
-            'arrTime',
-            'arvl_tm',
-            '여객선도착시각',
-          ]);
-          const reason = pickField(it, [
-            'ctrlReason',
-            'ctrlRsn',
-            'ctrl_rsn',
-            'ctlRsn',
-            'reason',
-            '통제사유',
-          ]);
+        // KOMSA v4는 동일 항로·선박의 상태변경 이력을 다중 행으로 반환하므로 항로별로 집계
+        type RouteGroup = {
+          routeName: string;
+          ports: Set<string>;
+          ships: Set<string>;
+          sailTimes: string[];
+          statuses: Array<'정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요'>;
+          latestChgDt: string;
+          latestStatusRaw: string;
+          latestReason: string;
+          latestShip: string;
+        };
+        const groups = new Map<string, RouteGroup>();
 
-          return {
-            id: `komsa-${idx}`,
-            routeName,
-            ports:
-              depPort && arrPort
-                ? `${depPort} · ${arrPort}`
-                : depPort || shipName || '제주 연안여객터미널',
-            status,
-            firstBoat: formatHhmm(firstTm || '08:00'),
-            lastBoat: formatHhmm(lastTm || '17:00'),
-            reason: reason || undefined,
-            notice:
-              status === '운항종료'
-                ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
-                : '바다 날씨는 수시로 바뀌니 출발 전 선사 공지도 꼭 확인하세요.',
-            officialUrl: 'https://mtis.komsa.or.kr/',
-          };
-        });
+        for (let idx = 0; idx < filtered.length; idx++) {
+          const it = filtered[idx];
+          const statusRaw = pickField(it, [
+            'nvg_stts_nm',
+            'nvgSttsNm',
+            'oprt_stts_nm',
+            'oprt_stts',
+            'oprtStsNm',
+            'oprtStatus',
+            'ctrl_yn',
+            'status',
+          ]);
+          const rowStatus = classifyFerryStatus(statusRaw);
+          const rawRoute =
+            pickField(it, ['lcns_seawy_nm', 'nvg_seawy_nm', 'lcnsSeawyNm', 'nvgSeawyNm', 'routeNm']) ||
+            `제주 항로 ${idx + 1}`;
+          const routeName = rawRoute.includes('-')
+            ? rawRoute
+                .split('-')
+                .map((s) => s.trim())
+                .filter(Boolean)
+                .join(' ↔ ')
+            : rawRoute;
+          const port = pickField(it, ['portcl_nm', 'port_nm', 'dep_port_nm', 'portNm']);
+          const ship = pickField(it, ['psnshp_nm', 'psnshpNm', 'ship_nm', 'shipNm']);
+          const sailTmRaw = pickField(it, ['sail_tm', 'sailTm', 'dep_tm', 'depTm']);
+          const sailHhmm = sailTmRaw ? formatHhmm(sailTmRaw) : '';
+          const chgDt = pickField(it, ['nvg_stts_chg_dt', 'nvgSttsChgDt', 'chg_dt']);
+          const reason = pickField(it, ['ctrl_rsn', 'ctrlRsn', 'reason']);
+
+          const key = routeName;
+          let g = groups.get(key);
+          if (!g) {
+            g = {
+              routeName,
+              ports: new Set(),
+              ships: new Set(),
+              sailTimes: [],
+              statuses: [],
+              latestChgDt: '',
+              latestStatusRaw: '',
+              latestReason: '',
+              latestShip: '',
+            };
+            groups.set(key, g);
+          }
+          if (port) g.ports.add(port);
+          if (ship) g.ships.add(ship);
+          if (sailHhmm && sailHhmm !== '--:--' && !g.sailTimes.includes(sailHhmm)) {
+            g.sailTimes.push(sailHhmm);
+          }
+          g.statuses.push(rowStatus);
+          if (!g.latestChgDt || chgDt >= g.latestChgDt) {
+            g.latestChgDt = chgDt;
+            g.latestStatusRaw = statusRaw;
+            g.latestShip = ship || g.latestShip;
+            if (reason) g.latestReason = reason;
+          }
+        }
+
+        const mappedFerries = Array.from(groups.values())
+          .slice(0, 12)
+          .map((g, idx) => {
+            const sortedTimes = g.sailTimes
+              .slice()
+              .sort((a, b) => toMinutes(a) - toMinutes(b));
+            const firstBoat = sortedTimes[0] ?? '--:--';
+            const lastBoat = sortedTimes[sortedTimes.length - 1] ?? firstBoat;
+
+            const hasNormal = g.statuses.includes('정상운항');
+            const hasControl = g.statuses.includes('전면통제') || g.statuses.includes('부분통제');
+            const allEnded = g.statuses.length > 0 && g.statuses.every((s) => s === '운항종료');
+
+            let status: '정상운항' | '부분통제' | '전면통제' | '운항종료' | '확인필요' = '확인필요';
+            if (hasNormal && hasControl) status = '부분통제';
+            else if (hasControl && !hasNormal) status = '전면통제';
+            else if (hasNormal) status = '정상운항';
+            else if (allEnded) status = '운항종료';
+
+            const subParts = [...Array.from(g.ports).slice(0, 2), ...Array.from(g.ships).slice(0, 2)];
+            const portsLabel = subParts.length > 0 ? subParts.join(' · ') : '제주 연안여객터미널';
+            const chgTime = g.latestChgDt ? formatHhmm(g.latestChgDt) : '';
+            const statusSummary = g.latestStatusRaw
+              ? `최근 상태: ${g.latestStatusRaw}${chgTime && chgTime !== '--:--' ? ` (${chgTime} 기준)` : ''}${
+                  g.latestShip ? ` · ${g.latestShip}` : ''
+                }`
+              : '바다 날씨는 수시로 바뀌니 출발 전 선사 공지도 꼭 확인하세요.';
+
+            return {
+              id: `komsa-${idx}`,
+              routeName: g.routeName,
+              ports: portsLabel,
+              status,
+              firstBoat,
+              lastBoat,
+              reason: g.latestReason || (hasControl ? g.latestStatusRaw || undefined : undefined),
+              notice:
+                status === '운항종료'
+                  ? '오늘 운항이 마감되었어요. 내일 첫배를 확인해 주세요.'
+                  : statusSummary,
+              officialUrl: 'https://mtis.komsa.or.kr/',
+            };
+          });
 
         if (mappedFerries[0]?.status === '확인필요' || mappedFerries[0]?.routeName.startsWith('제주 항로')) {
           lastFerrySchemaKeys = Object.keys(filtered[0])
@@ -1250,7 +1270,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      rev: 'v5.1-ferry-timeout',
+      rev: 'v5.2-ferry-live',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),

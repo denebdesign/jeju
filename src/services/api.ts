@@ -72,7 +72,7 @@ const PROXY_BASE_URL = ((import.meta.env.VITE_PROXY_BASE_URL as string | undefin
   /\/$/,
   ''
 );
-const FETCH_TIMEOUT_MS = 8000;
+const FETCH_TIMEOUT_MS = 18000;
 
 const VALID_ROUTE_CATEGORIES = new Set<Exclude<FlightRouteFilter, '전체'>>([
   '김포',
