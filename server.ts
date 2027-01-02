@@ -484,16 +484,39 @@ function getKmaAdvisoryDates(date: Date = new Date()): { fromTmFc: string; toTmF
 // ------------------------------------------------------------------
 // 1. 한국공항공사(KAC) 실시간 항공기 운항정보 조회_GW (B551178/flight-status)
 // ------------------------------------------------------------------
+let lastFlightSchemaKeys: string[] | null = null;
+
 function mapKacFlightRecord(
   rec: GenericRecord,
   index: number,
   forcedDirection?: 'departure' | 'arrival'
 ) {
   const flightNo =
-    pickField(rec, ['airFln', 'flightNum', 'fltNo', 'fltId', 'flightNo', 'flightNumber']) ||
-    `FLT${index}`;
+    pickField(rec, [
+      'airFln',
+      'airFltNo',
+      'flightNum',
+      'fltNo',
+      'fltId',
+      'flightId',
+      'flightName',
+      'fltName',
+      'flightNo',
+      'flightNumber',
+      'air_fln',
+      'flight_no',
+      'flt_no',
+      'fln',
+    ]) || `FLT${index}`;
   const airline =
-    pickField(rec, ['airlineKorean', 'airlineKor', 'alNm', 'airline', 'airlineName']) || '항공사';
+    pickField(rec, [
+      'airlineKorean',
+      'airlineKor',
+      'alNm',
+      'airline',
+      'airlineName',
+      'airline_korean',
+    ]) || '항공사';
   const boardingRaw = pickField(rec, [
     'boardingKor',
     'depAirport',
@@ -504,6 +527,7 @@ function mapKacFlightRecord(
     'startAirport',
     'schDeptCityCode',
     'depAirportCode',
+    'boarding_kor',
   ]);
   const arrivedRaw = pickField(rec, [
     'arrivedKor',
@@ -515,23 +539,68 @@ function mapKacFlightRecord(
     'endAirport',
     'schArvCityCode',
     'arrAirportCode',
+    'arrived_kor',
   ]);
 
-  const isDepFromJeju =
-    forcedDirection === 'departure' ||
-    boardingRaw.includes('제주') ||
-    boardingRaw.toUpperCase() === 'CJU';
-  const direction: 'departure' | 'arrival' = isDepFromJeju ? 'departure' : 'arrival';
+  // 출발지/도착지 실제 지명 기준으로 제주 출발·도착 우선 판별
+  const isBoardingJeju =
+    boardingRaw.includes('제주') || boardingRaw.toUpperCase() === 'CJU';
+  const isArrivingJeju =
+    arrivedRaw.includes('제주') || arrivedRaw.toUpperCase() === 'CJU';
+
+  let direction: 'departure' | 'arrival';
+  if (isBoardingJeju && !isArrivingJeju) {
+    direction = 'departure';
+  } else if (isArrivingJeju && !isBoardingJeju) {
+    direction = 'arrival';
+  } else {
+    direction = forcedDirection ?? 'departure';
+  }
 
   const boardingKor = boardingRaw || (direction === 'departure' ? '제주' : '국내선');
   const arrivedKor = arrivedRaw || (direction === 'arrival' ? '제주' : '국내선');
 
-  const std = formatHhmm(
-    pickField(rec, ['std', 'sta', 'schTime', 'planTm', 'scheduleTime', 'depTime', 'arrTime'])
-  );
-  const etdRaw = pickField(rec, ['etd', 'eta', 'estTime', 'chgTm', 'estimatedTime']);
+  const stdRaw = pickField(rec, [
+    'std',
+    'sta',
+    'schTime',
+    'schTm',
+    'stdTime',
+    'stdTm',
+    'staTime',
+    'staTm',
+    'planTm',
+    'scheduleTime',
+    'scheduledTime',
+    'depTime',
+    'arrTime',
+    'depStd',
+    'arrSta',
+    'schdTime',
+    'std_tm',
+    'std_time',
+    'flTime',
+  ]);
+  const std = formatHhmm(stdRaw);
+  const etdRaw = pickField(rec, [
+    'etd',
+    'eta',
+    'estTime',
+    'estTm',
+    'etdTime',
+    'etdTm',
+    'etaTime',
+    'etaTm',
+    'chgTm',
+    'chgTime',
+    'estimatedTime',
+    'atd',
+    'ata',
+  ]);
   const etd = etdRaw ? formatHhmm(etdRaw) : undefined;
-  const gate = pickField(rec, ['gate', 'boardingBridge', 'gateNo']) || undefined;
+  const gate =
+    pickField(rec, ['gate', 'gateNo', 'boardingGate', 'boardingBridge', 'gate_no']) ||
+    undefined;
   const rmkKor = pickField(rec, [
     'rmkKor',
     'remark',
@@ -540,10 +609,22 @@ function mapKacFlightRecord(
     'flightStatus',
     'operStatus',
     'delayReason',
+    'rmk_kor',
   ]);
   const mapped = normalizeFlightStatus(rmkKor);
   const otherAirport = direction === 'departure' ? arrivedKor : boardingKor;
   const routeCategory = normalizeRouteCategory(otherAirport);
+
+  if (index === 0) {
+    if (flightNo === `FLT${index}` || std === '--:--') {
+      lastFlightSchemaKeys = Object.keys(rec)
+        .map((k) => k.replace(/[^A-Za-z0-9_]/g, '').slice(0, 24))
+        .filter(Boolean)
+        .slice(0, 24);
+    } else {
+      lastFlightSchemaKeys = null;
+    }
+  }
 
   return {
     id: `${direction}-${flightNo}-${std}-${index}`,
@@ -1085,7 +1166,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      rev: 'v4-ipv4',
+      rev: 'v4-ipv4-2',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),
@@ -1123,6 +1204,7 @@ async function startServer() {
         cacheStatus: 'MISS',
         updatedAtKst: saved.updatedAtKst,
         warning: null,
+        ...(lastFlightSchemaKeys ? { schemaKeys: lastFlightSchemaKeys } : {}),
       });
     } catch (err) {
       const reason = sanitizeErrorReason(err);
