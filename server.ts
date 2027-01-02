@@ -988,7 +988,7 @@ async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
   const todayYmd = getKmaAdvisoryDates().toTmFc;
   const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4/get-ferry-route-info-v4';
-  const PROBE_TIMEOUT_MS = 8000;
+  const FERRY_TIMEOUT_MS = 25000;
   const diag: string[] = [];
   const accepted: string[] = [];
 
@@ -1025,7 +1025,7 @@ async function loadKomsaFerries() {
         const text = await fetchExternalText(
           candidate.buildUrl(key),
           'application/json, application/xml, text/xml',
-          PROBE_TIMEOUT_MS
+          FERRY_TIMEOUT_MS
         );
         const parsed = parseRecordsFromBody(text);
         if (parsed.errorCode) {
@@ -1250,7 +1250,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      rev: 'v5-all-live',
+      rev: 'v5.1-ferry-timeout',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),
