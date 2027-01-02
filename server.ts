@@ -101,7 +101,9 @@ function buildServiceKeyVariants(rawKey: string): string[] {
 /** 안전한 짧은 에러 코드만 추출 (키/URL 절대 포함 금지) */
 function sanitizeErrorReason(err: unknown): string {
   if (!(err instanceof Error)) return 'UNKNOWN_ERROR';
-  if (err.name === 'AbortError') return 'UPSTREAM_TIMEOUT';
+  if (err.name === 'AbortError') {
+    return err.message.startsWith('UPSTREAM_TIMEOUT_') ? err.message : 'UPSTREAM_TIMEOUT';
+  }
   const msg = err.message || 'ERROR';
   // 키가 섞일 가능성을 원천 차단하기 위해 짧은 상태 코드/영문·숫자·밑줄·콜론·파이프만 허용
   const cleaned = msg.replace(/[^A-Za-z0-9_:.\-|/\s]/g, '').trim().slice(0, 220);
@@ -131,16 +133,35 @@ function isLikelyAuthError(err: unknown): boolean {
 async function fetchExternalText(
   rawUrl: string,
   accept: string,
-  timeoutMs: number = FETCH_TIMEOUT_MS
+  timeoutMs: number = FETCH_TIMEOUT_MS,
+  options?: { minimalHeaders?: boolean }
 ): Promise<string> {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('INVALID_PROTOCOL');
   }
   const client = parsed.protocol === 'https:' ? https : http;
+  const headers: Record<string, string> = options?.minimalHeaders
+    ? {
+        Accept: accept,
+        'User-Agent': 'curl/8.5.0',
+      }
+    : {
+        Accept: accept,
+        'Accept-Encoding': 'identity',
+        Connection: 'close',
+        'User-Agent': 'curl/8.5.0',
+      };
 
   return new Promise<string>((resolve, reject) => {
     let settled = false;
+    let socketConnected = false;
+    let tlsSecured = parsed.protocol === 'http:';
+    let gotResponse = false;
+    let resStatus = 0;
+    let receivedBytes = 0;
+    let contentLength = '';
+    let transferEncoding = '';
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
@@ -153,16 +174,20 @@ async function fetchExternalText(
         method: 'GET',
         family: 4,
         agent: false,
-        headers: {
-          Accept: accept,
-          'Accept-Encoding': 'identity',
-          Connection: 'close',
-          'User-Agent': 'curl/8.5.0',
-        },
+        headers,
       },
       (res) => {
+        gotResponse = true;
+        resStatus = res.statusCode ?? 0;
+        contentLength = String(res.headers['content-length'] ?? '').replace(/[^0-9]/g, '');
+        transferEncoding = String(res.headers['transfer-encoding'] ?? '')
+          .replace(/[^A-Za-z0-9_-]/g, '')
+          .slice(0, 12);
         const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('data', (chunk: Buffer) => {
+          receivedBytes += chunk.length;
+          chunks.push(chunk);
+        });
         res.on('error', (err: NodeJS.ErrnoException) => {
           finish(() => reject(new Error(`NET_${err.code || 'STREAM_ERR'}`)));
         });
@@ -181,8 +206,27 @@ async function fetchExternalText(
       }
     );
 
+    req.on('socket', (sock) => {
+      sock.once('connect', () => {
+        socketConnected = true;
+      });
+      sock.once('secureConnect', () => {
+        tlsSecured = true;
+      });
+    });
+
     const timer = setTimeout(() => {
-      const abortErr = new Error('UPSTREAM_TIMEOUT');
+      let stage = 'TCP';
+      if (gotResponse) {
+        stage = `BODY_S${resStatus}_B${receivedBytes}${contentLength ? `_CL${contentLength}` : ''}${
+          transferEncoding ? `_TE_${transferEncoding}` : ''
+        }`;
+      } else if (tlsSecured) {
+        stage = 'HDR';
+      } else if (socketConnected) {
+        stage = 'TLS';
+      }
+      const abortErr = new Error(`UPSTREAM_TIMEOUT_${stage}`);
       abortErr.name = 'AbortError';
       req.destroy();
       finish(() => reject(abortErr));
@@ -992,7 +1036,7 @@ async function loadKomsaFerries() {
   const keyVariants = buildServiceKeyVariants(KOMSA_FERRY_API_KEY);
   const todayYmd = getKmaAdvisoryDates().toTmFc;
   const base = 'https://apis.data.go.kr/B554035/ferry-route-info-v4/get-ferry-route-info-v4';
-  const FERRY_TIMEOUT_MS = 20000;
+  const FERRY_TIMEOUT_MS = 12000;
   const diag: string[] = [];
   const accepted: string[] = [];
 
@@ -1028,8 +1072,9 @@ async function loadKomsaFerries() {
       try {
         const text = await fetchExternalText(
           candidate.buildUrl(key),
-          'application/json, application/xml, text/xml',
-          FERRY_TIMEOUT_MS
+          '*/*',
+          FERRY_TIMEOUT_MS,
+          { minimalHeaders: true }
         );
         const parsed = parseRecordsFromBody(text);
         if (parsed.errorCode) {
@@ -1270,7 +1315,7 @@ async function startServer() {
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      rev: 'v5.2-ferry-live',
+      rev: 'v5.3-ferry-diag',
       updatedAtKst: formatNowKst(),
       configured: {
         flights: Boolean(KAC_FLIGHT_API_KEY),
